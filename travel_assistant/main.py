@@ -3,6 +3,7 @@
 # Complete the one TODO inside main() below.
 import os
 
+from tools import convert_currency, get_local_time, get_weather
 from agent_framework import Agent
 from agent_framework.foundry import FoundryChatClient
 from agent_framework_foundry_hosting import ResponsesHostServer
@@ -26,8 +27,10 @@ def main() -> None:
     agent = Agent(
         client=client,
         name="travel-buddy",
-        instructions="you are a friendly travel assistant that gives practical, concise trip-planning advice — local context, budget awareness, and safety-minded tips",
-        # History is managed by the hosting infrastructure, so don't store it server-side.
+        instructions=("you are a friendly travel assistant that gives practical, concise trip-planning advice — local context, budget awareness, and safety-minded tips"
+        "Use your tools for weather, local time, and currency conversion "
+        "when the traveler asks time-sensitive questions. Keep answers brief."),
+        tools=[get_weather, get_local_time, convert_currency],  # <-- add this line
         default_options={"store": False},
     )
 

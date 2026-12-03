@@ -37,7 +37,16 @@ services:
                 - Azure AI AgentServer
                 - Responses Protocol
                 - Travel Assistant
-                - Function Tools  
+                - Function Tools 
+        # <-- added
+            # ... protocols unchanged ...
+            env:
+            PYTHONNOUSERSITE: "1"
+            AZURE_AI_PROJECT_ENDPOINT: ${FOUNDRY_PROJECT_ENDPOINT}
+            AZURE_AI_MODEL_DEPLOYMENT_NAME: ${AZURE_AI_MODEL_DEPLOYMENT_NAME}
+            WORKSHOP_RESOURCE_PREFIX: ${WORKSHOP_RESOURCE_PREFIX}
+            MCP_SERVER_LABEL: ${MCP_SERVER_LABEL}   # <-- added
+            MCP_SERVER_URL: ${MCP_SERVER_URL}       # <-- added 
         name: zy-travel-buddy
         project: travel_assistant
         protocols:

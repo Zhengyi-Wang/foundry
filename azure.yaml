@@ -27,7 +27,7 @@ services:
             AZURE_AI_PROJECT_ENDPOINT: ${FOUNDRY_PROJECT_ENDPOINT}
             PYTHONNOUSERSITE: "1"
             WORKSHOP_RESOURCE_PREFIX: ${WORKSHOP_RESOURCE_PREFIX}
-            
+            TOOLBOX_ENDPOINT: ${TOOLBOX_ENDPOINT} 
         host: azure.ai.agent
         kind: hosted
         language: python
@@ -39,6 +39,8 @@ services:
                 - Responses Protocol
                 - Travel Assistant
                 - Function Tools 
+                - MCP Tools
+                - Toolbox Tools
              # <-- added 
         name: zy-travel-buddy
         project: travel_assistant

@@ -1,4 +1,5 @@
 .env.example
+foundry_downloaded_skills/
 .venv
 __pycache__
 *.pyc

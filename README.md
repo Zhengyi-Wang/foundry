@@ -2,10 +2,10 @@
 
 Built on the upstream [foundry-samples](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/agent-framework/responses).
 
-> **Progress:** Step `05` of `9` — **RAG (Foundry IQ)**  
-> ▰▰▰▰▰▱▱▱▱▱
+> **Progress:** Step `06` of `9` — **Skills**  
+> ▰▰▰▰▰▰▱▱▱▱
 
-<!-- step: 05 -->
+<!-- step: 06 -->
 
 <details>
 <summary>Workshop map</summary>
@@ -15,8 +15,8 @@ Built on the upstream [foundry-samples](https://github.com/microsoft-foundry/fou
 - Step 02 — Function tools ✅
 - Step 03 — MCP integration ✅
 - Step 04 — Foundry Toolbox ✅
-- **Step 05 — RAG (Foundry IQ)**
-- Step 06 — Skills
+- Step 05 — RAG (Foundry IQ) ✅
+- **Step 06 — Skills**
 - Step 07 — Multi-agent
 - Step 08 — Workflow (experimental)
 - Step 09 — Memory (experimental)
@@ -27,453 +27,587 @@ Built on the upstream [foundry-samples](https://github.com/microsoft-foundry/fou
 If something looks broken see [Troubleshooting](.workshop/docs/steps/00-intro.md#troubleshooting).
 
 
-# Step 5 — Ground TravelBuddy in your own data with Foundry IQ (through your toolbox)
+# Step 6 — Package a reusable behaviour as a Skill (local **and** Foundry)
 
-> **Goal:** add **retrieval-augmented generation (RAG)** so TravelBuddy answers destination questions from **your own** curated Azure AI Search index, through a **Foundry IQ knowledge base** that joins your Step 4 **Foundry Toolbox** as one more tool — keeping the function tools and the rest of the toolbox intact.
+> **Goal:** package repeatable behaviour into named, reusable **Skills** the model loads on demand. You work through it in **two parts**. **Part A** ships a **local** `travel-guide` skill (already in your repo) that renders a colorful, downloadable PDF trip guide grounded in your Step 5 Foundry IQ knowledge base — you *review* it, wire it into `main.py`, tag it in `azure.yaml`, then run and deploy. **Part B** adds a **Foundry** `response-guardrails` skill uploaded to the project — a reusable behaviour any agent can share — then run and deploy again. You keep the Step 5 tools, toolbox, and knowledge base intact throughout.
 
 ## What you'll learn
 
-- What **RAG** is, and why grounding beats relying on the model's training data for facts you own
-- What **Foundry IQ** adds on top of a search index: a **knowledge source** that points at your index and a **knowledge base** that exposes retrieval as an MCP tool
-- Why TravelBuddy retrieves through a **tool it chooses to call** rather than a **context provider** that runs before every turn — and what that changes in a multi-turn conversation
-- How to make the agent write a **standalone query** for each question, retrieve **fresh** evidence when the topic changes, and **cite** what it used
-- How to add a tool to an existing toolbox as a **new toolbox version**, keep the Step 4 version as your rollback, and check whether the new tool **requires approval**
-- Which identity does what: **you** build the index and knowledge base, the deployed agent's **instance identity** reads them through an **agentic-identity** connection — no keys anywhere
+- What an Agent Framework **Skill** is, and how it bundles a prompt template, an I/O schema, and a deterministic tool script
+- How `SkillsProvider` advertises a skill's name + description and loads its full body only when the model decides it's relevant
+- The difference between a **local skill** (ships with your agent code) and a **Foundry skill** (uploaded to the project, downloaded at runtime, shareable across agents)
+- Why local skills may run a **trusted script runner** while a **script filter** blocks any downloaded Foundry skill from executing code — and why both live behind a **single** provider so their tool names never collide
+- Why skills keep instructions lean — repeated behaviour lives in a folder (or in the project), not in an ever-growing system prompt
+- That Foundry skills need a **project role** (`Foundry User`) and **public network access**, yet still don't change your deployment shape — no new azd-managed resource, no `azd provision`
 
 ## What's already in the repo
 
-- `travel_assistant/main.py`, `travel_assistant/tools.py`, `travel_assistant/requirements.txt`, and the repo-root `azure.yaml` — carried over from Step 4 (TravelBuddy with the three function tools **and** the Foundry Toolbox). Nothing was deleted when you advanced.
-- `travel_assistant/data/itinerary.csv` — the Step 4 sample itinerary for Code Interpreter.
-- `travel_indexer/` — a **new sibling folder** (delivered when you advanced) that holds the out-of-band setup, *outside* the agent's packaged folder:
-  - `travel_indexer/data/destinations.json` — a small seed of curated destination records (city, country, summary, highlights). This is the corpus you index.
-  - `travel_indexer/provision_index.py` — creates **your** Search index (with a semantic configuration) and uploads the destinations.
-  - `travel_indexer/provision_kb.py` — creates **your** knowledge source and knowledge base on top of that index and prints the knowledge base's MCP endpoint as a `KNOWLEDGE_BASE_MCP_ENDPOINT` line for `.env`.
+- Everything from Steps 1–5 in `travel_assistant/` — the three function tools, the Foundry Toolbox, and the Step 5 knowledge base retrieval rules in the agent's instructions. Nothing was deleted when you advanced.
+- `travel_toolbox/toolbox.yaml` — the toolbox definition, still a sibling of `travel_assistant/`. Your deployed agent uses toolbox **version 2**, which you created in Step 5 by adding the Foundry IQ knowledge base.
+- `travel_indexer/` — the out-of-band index and knowledge base scripts from Step 5, a sibling of `travel_assistant/`.
+- `travel_assistant/skills/travel-guide/` — the **complete, ready-to-review** local skill: `SKILL.md` and `scripts/create_travel_guide.py`. In Part A you **read** these and wire them in — you don't author them from scratch.
+- `foundry_skills/` — a **new sibling folder** (delivered when you advanced), the out-of-band home of the Foundry skill:
+  - `foundry_skills/skills/response-guardrails/SKILL.md` — the **source of truth** for the Foundry skill (delivered; its exact wording isn't the point — the *wiring* is).
+  - `foundry_skills/provision_skills.py` — a complete, one-shot uploader you run once (and again after editing the Foundry skill's `SKILL.md`).
 
-  Both scripts are complete — you read and run them, you don't write them. They need no extra install: `azure-search-documents`, `azure-identity`, and `python-dotenv` are already in the environment you built from `travel_assistant/requirements.txt`.
-- `travel_toolbox/toolbox.yaml` — the toolbox definition from Step 4. **Unchanged**: you add the knowledge base to the **live** toolbox with `azd ai toolbox connection add`, not by editing this file.
+**Why `foundry_skills/` lives outside `travel_assistant/`.** `azd deploy` packages **only** `travel_assistant/` (the `travel-buddy` service's `project:` in `azure.yaml`) into the deployed agent's container. The Foundry skill is uploaded to the **project** once, offline — the provisioning script and its source `SKILL.md` are *tooling*, not part of the running agent — so they live in a sibling folder that is never bundled into the container, exactly like `travel_indexer/` and `travel_toolbox/`. At runtime the agent downloads the finished skill from the project; it never needs `provision_skills.py` on disk.
 
-**Why the scripts live in `travel_indexer/`, not in `travel_assistant/`.** `azd` uploads **only** `travel_assistant/` (the `project:` of the `travel-buddy` service in `azure.yaml`) as the deployed agent's source package. The index and knowledge base are built once, offline — the scripts and their source JSON are *tooling*, not part of the running agent — so they live in a sibling folder that is never uploaded. This is the same reason `travel_toolbox/` sits outside `travel_assistant/`. At runtime the agent reaches the knowledge base through the toolbox; it never needs these files on disk, and it has no Search client or Search settings of its own.
-
-In this step you make **delta-only** edits: build your index and knowledge base once with the two scripts, add the knowledge base to your toolbox as a **new toolbox version**, append retrieval rules to the instructions in `main.py`, refresh the description and tags in `azure.yaml`, and point the azd env's `TOOLBOX_ENDPOINT` at the new version. The new `.env` values are read only by the scripts and `azd` commands, never by the agent. No new Python package, no new azd-managed resource, no `azd provision`.
-
-## Prerequisites
-
-Foundry IQ runs on an **Azure AI Search** service. In this workshop **everyone shares one Search service** (your facilitator provides it, or you bring your own); each participant creates their **own** index, knowledge source, and knowledge base in it, named with your `WORKSHOP_RESOURCE_PREFIX`. The service is *not* declared in `azure.yaml` and *not* created by `azd provision`. Before you start, check:
-
-- **The Search service** is **Basic tier or higher** and you have its endpoint (`https://<search-name>.search.windows.net`).
-- **API access control** on the service (Azure portal → your Search service → **Settings → Keys**) is **Role-based access control** or **Both**. With **API keys** only, every keyless call in this step fails with `403`. See [Search RBAC](https://learn.microsoft.com/azure/search/search-security-rbac).
-- **Semantic ranker** is enabled on the service (the **Free** plan is enough). Foundry IQ ranks results with it, and the service must be in a [region that supports agentic retrieval](https://learn.microsoft.com/azure/search/search-region-support).
-- **Room for one more knowledge base.** A Search service holds a limited number of knowledge sources and knowledge bases, and each participant adds one of each ([limits](https://learn.microsoft.com/azure/search/search-limits-quotas-capacity#agentic-retrieval-limits)):
-
-  | Search tier | Knowledge sources / knowledge bases per service |
-  |---|---|
-  | Free | 3 |
-  | Basic | 15 (5 for Basic services created before April 3, 2024) |
-  | S1 | 50 |
-  | S2 / S3 | 200 |
-
-  A larger class needs S1 or higher. Retrieval is also metered: on the default **Free** agentic retrieval plan the service gets a monthly allowance, and once it's used, retrieval answers `HTTP 402` until the next month or until someone switches the service to the **Standard** (pay-as-you-go) plan — see [enable or disable agentic retrieval](https://learn.microsoft.com/azure/search/agentic-retrieval-how-to-enable-disable).
-- **Your roles.** The two scripts create the index, knowledge source, and knowledge base (service management) **and** upload documents (data) — two different permissions on the Search service:
-  - **`Search Service Contributor`** — create and delete the index, knowledge source, and knowledge base definitions.
-  - **`Search Index Data Contributor`** — upload the destination documents.
-
-  You also add a **project connection** in Foundry, which needs the **`Foundry Project Manager`** role on your project that you already hold from [Step 0](.workshop/docs/steps/00-intro.md) (`Foundry User` can use connections but not [add them](https://learn.microsoft.com/azure/foundry/how-to/connections-add#prerequisites)).
-
-  These roles are for **you** (your `az login` user). The **deployed** agent reads the knowledge base under its **own** identity; you grant it read-only access (`Search Index Data Reader`) in [Run and deploy](#run-and-deploy-travelbuddy), not here.
-
-  <!-- terminal -->
-  ```bash
-  # bash / zsh
-  SCOPE="/subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.Search/searchServices/<search-name>"
-  USER_ID="$(az ad signed-in-user show --query id -o tsv)"
-  az role assignment create --assignee "$USER_ID" --role "Search Service Contributor" --scope "$SCOPE"
-  az role assignment create --assignee "$USER_ID" --role "Search Index Data Contributor" --scope "$SCOPE"
-  ```
-
-  <!-- terminal -->
-  ```powershell
-  # PowerShell
-  $SCOPE = "/subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.Search/searchServices/<search-name>"
-  $USER_ID = az ad signed-in-user show --query id -o tsv
-  az role assignment create --assignee $USER_ID --role "Search Service Contributor" --scope $SCOPE
-  az role assignment create --assignee $USER_ID --role "Search Index Data Contributor" --scope $SCOPE
-  ```
-
-  > **Can't assign roles yourself?** `az role assignment create` needs permission to assign roles on the Search service (`Microsoft.Authorization/roleAssignments/write`). **Owner**, **User Access Administrator**, and **Role Based Access Control Administrator** have it; the Search roles above don't. In a class you usually don't have it, so send your facilitator your object ID (`az ad signed-in-user show --query id -o tsv`) and ask them to run these two assignments for you — and later the agent's grant in [Run and deploy](#run-and-deploy-travelbuddy). A facilitator can [delegate this narrowly](https://learn.microsoft.com/azure/role-based-access-control/delegate-role-assignments-overview): **Role Based Access Control Administrator** on the Search service only, with a condition that allows assigning just `Search Service Contributor`, `Search Index Data Contributor`, and `Search Index Data Reader`.
-  >
-  > **Your prefix is a naming rule, not a security boundary.** Search has no per-object role for knowledge sources or knowledge bases, so `Search Service Contributor` lets every participant create, change, and delete **any** index, knowledge source, or knowledge base on the shared service — and read its admin keys ([Search roles](https://learn.microsoft.com/azure/search/search-security-rbac)). Only touch objects whose names start with your `WORKSHOP_RESOURCE_PREFIX`; `.workshop/scripts/cleanup.py` deletes nothing else. Use a shared service only for a class of people you trust, and give each participant their own service when the data matters.
-
-- **Up-to-date Foundry extensions for azd.** This step uses `azd ai connection` and `azd ai toolbox connection add`, which ship in the `microsoft.foundry` extension bundle you installed in [Step 0](.workshop/docs/steps/00-intro.md). Upgrade it first: `azd ext upgrade microsoft.foundry` (this also upgrades the extensions it bundles). Then run `azd ext list --installed` and check that `azure.ai.connections` is **1.0.1 or newer** and `azure.ai.toolboxes` is **1.1.0 or newer** — the versions this step was tested with (on azd 1.40.0).
+**Source-of-truth discipline.** Edit `foundry_skills/skills/response-guardrails/SKILL.md`, then re-run `provision_skills.py`. The agent re-downloads the skill at runtime into a writable temp dir (`<tempdir>/foundry_downloaded_skills/`) — **never edit that copy** (it is a throwaway cache, recreated each startup). Two copies is expected, and mirrors the indexer (source JSON vs. the live index).
 
 ## Concept (5-min read)
 
-Large language models are confident but stale: they only know what was in their training data, and they'll happily invent details about a destination they've never seen your notes on. **Retrieval-augmented generation (RAG)** fixes this by splitting the problem into two halves:
+As an agent grows, the temptation is to keep stuffing rules into the system prompt: "when someone wants a trip guide, render it as a PDF, group nearby activities, prefer retrieved facts…". That bloats the prompt, is hard to reuse, and mixes *what the agent is* with *how it does one specific job*.
 
-1. **Index once (offline).** You load the data you own — here, a JSON file of destination records — into a search index, one searchable document per record. Foundry IQ then wraps the index in a **knowledge source** (a pointer to the index; no data is copied) and a **knowledge base** (the retrieval endpoint agents call). You run both scripts once, out-of-band, exactly like you created the toolbox in Step 4.
-2. **Retrieve on demand (online).** When TravelBuddy needs destination facts, it calls the knowledge base's one MCP tool, `knowledge_base_retrieve`, with a query it wrote for the current question. The knowledge base searches your index, reranks with the semantic ranker, and returns the best passages, each with a **title** the agent cites.
+A **Skill** extracts that job into a self-contained package the model can discover and load only when the task calls for it. Each skill is a folder with:
 
-> **What's a "turn"?** One user message plus the agent's reply to it — one call to the agent's `/responses` endpoint. A **session** is the sequence of turns that make up one conversation. A turn can contain *several* model round-trips when the model calls tools, so the agent can retrieve, read the results, and retrieve again — all in one turn.
+- a **`SKILL.md`** — YAML front-matter (`name`, `description`) plus a Markdown body describing the workflow, arguments, and output contract (this is the prompt template),
+- an **I/O schema** — the script arguments the skill declares (here: `city`, `days`, `interests`, `tone`, `source_summary`),
+- an optional **tool script** — a deterministic helper (`scripts/create_travel_guide.py`) that renders a downloadable PDF guide and returns predictable JSON.
 
-### Why not a context provider?
+`SkillsProvider` advertises each skill's `name` + `description` to the model — cheaply, without loading the full body. When the model decides a skill is relevant, it loads the body and can run the declared script through a **trusted script runner** you supply. That runner is where you enforce safety (only file-based scripts, no path escapes, a timeout).
 
-The Agent Framework also ships a ready-made way to ground an agent in Azure AI Search: the `AzureAISearchContextProvider`. A **context provider** runs *automatically, before* the model sees each turn, searches, and injects what it finds. That guarantees a search every turn — but **what it searches with** matters. In semantic mode, the provider joins every user and assistant message the host hands it into **one** query string, and the hosted runtime hands it the whole conversation so far:
+> **How skills are loaded (progressive disclosure).** A skill is *not* auto-injected. `SkillsProvider` only puts each skill's `name` + `description` in the system prompt; the model then decides, turn by turn, whether to pull it in:
+>
+> 1. **Advertise** — names + descriptions are always visible, so the model knows what exists (cheap, a few tokens each).
+> 2. **Load** — the model calls `load_skill(<name>)` **only when it judges the skill relevant** to the current request; that's when the full `SKILL.md` body enters context.
+> 3. **Read / run** — it then reads any declared resources and, for a local skill, invokes the script through the trusted runner.
+>
+> The consequence: the model won't load a skill on its own just because you *want* it applied everywhere. An always-on behaviour like `response-guardrails` only loads if the system prompt **explicitly tells the model to use it** (that's why the instructions say "ALWAYS USE the response-guardrails skill for every response"). Even then, loading is the model's decision — treat it as strong guidance, not a hard guarantee. To confirm a skill actually loaded, look for its evidence in the reply: `response-guardrails` ends every response with a `GUARDRAILS-APPLIED` marker. There is no eager/always-load flag on `from_paths` — selective, on-demand loading is the whole point (it keeps the prompt small).
 
-```python
-# AzureAISearchContextProvider.before_run (agent-framework)
-filtered_messages = [m for m in context.input_messages
-                     if m.text.strip() and m.role in ["user", "assistant"]]
-if self.mode == "semantic":
-    query = "\n".join(msg.text for msg in filtered_messages)   # the whole history
-```
+**Skill vs. tool vs. RAG.** These three layers now coexist in TravelBuddy:
 
-Ground TravelBuddy with that provider (plus a small debug provider that logs each query), ask about Tokyo, then follow up with `And about Paris?`, and the second query carries the first question, the agent's **entire** Tokyo answer, and only then the three new words:
+- A **tool** (Step 2/4) is a single callable action the model invokes mid-turn.
+- **RAG** (Step 5) is the Foundry IQ knowledge base, a toolbox tool the model *calls* when it needs destination facts.
+- A **skill** is a *packaged behaviour* — prompt + schema + (optional) script — the model loads *selectively* when a whole task (like "make me a trip guide") matches. It composes the other layers: the travel-guide skill tells the model to retrieve the city's facts from the knowledge base first, then renders them straight into the PDF, and it can call other tools.
 
-```text
-[RAG] query='What can I do in Tokyo from the index?'
-[RAG] hits=['[Source: marrakech] ...', '[Source: tokyo] ...', '[Source: vancouver] ...']
+**Local vs. Foundry.** A **local** skill lives in your repo and deploys with the agent — simple and self-contained; here it's `travel-guide`, which renders the PDF. A **Foundry** skill is uploaded to the project and can be discovered by *other* agents with project access — better for sharing a behaviour across a team. Here it's `response-guardrails`, a domain-agnostic Responsible-AI behaviour the agent applies to **every** response, and that any other agent could reuse unchanged. In this step you build **both** and see them coexist. The Foundry-skill download pattern mirrors the upstream `12-foundry-skills` sample.
 
-[RAG] query='What can I do in Tokyo from the index?\nFrom the Tokyo index, you can
-             focus on:\n- Quiet gardens\n- Neon crossings\n- Tiny restaurants\n ...
-             \nAnd about Paris?'
-[RAG] hits=['[Source: tokyo] ...', '[Source: marrakech] ...', '[Source: vancouver] ...']
-```
+**One provider, two folders.** You don't register two `SkillsProvider`s (they'd collide on skill-loading tool names). Instead you download the Foundry skill next to the local one and hand **both folders** to a single `SkillsProvider.from_paths([local, downloaded], script_runner=..., script_filter=...)`. The one runner exists for the local skill's `create_travel_guide.py`; a `script_filter` arms it for **local skills only**, so a downloaded (remote) skill can never run a script — a remote skill body never executes local code.
 
-![TravelBuddy grounded with AzureAISearchContextProvider instead of Foundry IQ: Foundry Toolkit Hosted Agent Playground showing a two-turn TravelBuddy session — a Tokyo question answered from the index, then a Paris follow-up — beside the Session Details Logs pane, where a debug provider prints the RAG query and hits for each turn: the first query is just the question, while the second contains that question, the agent's entire Tokyo answer, and the new Paris one](.workshop/docs/assets/05-rag-query-accumulation.png)
-
-That trace shows the two risks of automatic retrieval in a long conversation:
-
-- **Retrieval contamination** — earlier turns shape the new query, so results drift toward what you already discussed (Tokyo is rank 1 for a Paris question).
-- **Generation contamination** — earlier retrieved facts stay in the conversation and can colour the next answer, even when the new retrieval is correct.
-
-Neither is an inherent flaw of context providers — a provider *can* be written to search with only the latest question — but you would have to build, test, and maintain that yourself. This step puts retrieval in a **tool** instead:
-
-| | Context provider (`AzureAISearchContextProvider`) | Foundry IQ through the toolbox (this step) |
-|---|---|---|
-| When retrieval runs | Automatically, before every turn | When the agent decides it needs facts |
-| Query | Built by the provider (here: the whole conversation) | Written by the agent for the current question |
-| How results arrive | Injected ahead of the conversation | As a tool result the agent asked for |
-| Retrieval pipeline | Your code (`top_k`, mode, filters) | Managed by Foundry IQ (search, semantic rerank, titles for citations) |
-| Visibility | Invisible unless you log it | Every call is a tool span in **Traces**, with its query and results |
-| Reuse | One provider per agent | One knowledge base any agent or toolbox can use |
-| Cost | A search every turn | A search only when called |
-
-Two honest trade-offs come with the tool:
-
-- **Retrieval is optional.** A tool is called when the *model* decides to. TravelBuddy's instructions tell it exactly when to retrieve, which is enough for a travel assistant — but if your application must **guarantee** retrieval on every request, use a deterministic step (or a context provider) instead.
-- **Tool results stay in the session.** The hosted runtime keeps each tool call **and its result** in the conversation history, so old results are still visible to the model on later turns. Using a tool makes retrieval explicit; it does not erase history. That's why the instructions you add tell TravelBuddy to retrieve again whenever the destination changes and never to reuse earlier results for a different destination — and why each test below starts a new session.
-
-### Where everything lives, and who calls what
+> **Alternative: serving the Foundry skill through the Toolbox (MCP skills).** Foundry can also expose a skill *through the Toolbox over MCP* instead of the REST download used here. In that model you attach the skill to your toolbox version (`azd ai skill create` + attach) and let the agent discover it via `FoundryToolbox(credential, load_tools=False).as_skills_provider()` — no runtime ZIP download, no local cache, and skill bodies/resources are fetched on demand. See the upstream [`12_foundry_toolbox_mcp_skills`](https://github.com/microsoft/agent-framework/tree/main/python/samples/04-hosting/foundry-hosted-agents/responses/12_foundry_toolbox_mcp_skills) sample. This workshop deliberately keeps the **REST download** pattern because it also teaches a *local* skill with a runnable script (`create_travel_guide.py`), and one `SkillsProvider` over two folders is the clearest way to show local and Foundry skills side by side. If your agent only needs remote, script-free skills, the Toolbox route is simpler.
 
 ```mermaid
 flowchart LR
-  subgraph offline["Once, from your laptop (signed in as you)"]
-    J["destinations.json"] -->|"provision_index.py"| I[("Search index<br/>your-prefix-destinations")]
-    I -->|"provision_kb.py"| KS["Knowledge source<br/>your-prefix-destinations-ks"]
-    KS --> KB["Knowledge base<br/>your-prefix-travel-kb"]
-  end
-  subgraph online["On demand, deployed (as the agent's instance identity)"]
-    U["Traveler"] --> A["TravelBuddy<br/>hosted agent"]
-    A -->|"MCP tool call"| T["Foundry Toolbox<br/>new version"]
-    T -->|"agentic-identity connection"| M["Knowledge base MCP endpoint<br/>knowledge_base_retrieve"]
-  end
-  M --> KB
+    Traveler[Traveler asks for a trip guide] --> Agent[TravelBuddy]
+    Agent -->|name + description match| Provider[SkillsProvider]
+    Provider --> Local[Local travel-guide skill]
+    Provider --> Foundry[Foundry response-guardrails skill]
+    Local -->|trusted runner| Script[scripts/create_travel_guide.py]
+    Foundry -. downloaded from project, scripts filtered out .-> Provider
+    Script -->|PDF guide + JSON| Agent
+    KB[(Foundry IQ knowledge base)] -. destination facts, via the toolbox .-> Agent
+    Agent --> Traveler
 ```
 
-- **You** run the two scripts with your own Entra ID sign-in (`DefaultAzureCredential`), using the roles from [Prerequisites](#prerequisites).
-- **The deployed agent** never talks to Search directly. It calls the toolbox; the toolbox calls the knowledge base's MCP endpoint through a **project connection** whose auth type is **agentic identity** — a token for the agent's **instance identity**, with audience `https://search.azure.com`. That identity gets `Search Index Data Reader`, nothing broader. No key, secret, or connection string is involved anywhere.
-- **The traveler's identity is not passed to Search.** Search sees the agent, so every TravelBuddy user can retrieve every document in your index, and a service-scope reader can read **every** index on the shared service. Keep workshop data non-sensitive; permission-aware retrieval per user is a different setup, out of scope here.
-- The knowledge base is **model-free**: minimal reasoning effort and extractive output. TravelBuddy already writes the query and composes the answer, so the knowledge base only retrieves and ranks — it needs no model deployment and no role on your Foundry resource.
+**Learn more**
 
-Helpful references:
+- [Skills in Microsoft Agent Framework](https://learn.microsoft.com/agent-framework/user-guide/skills)
+- [Agents and context providers overview](https://learn.microsoft.com/agent-framework/user-guide/agents/)
+- [Hosted agents in Microsoft Foundry](https://learn.microsoft.com/azure/ai-foundry/agents/)
+- [Agent identity concepts in Microsoft Foundry](https://learn.microsoft.com/azure/foundry/agents/concepts/agent-identity) — per-agent Entra identities; the identity the deployed agent uses to download the Foundry skill
+- [Manage hosted agents — retrieve the agent identity for role assignments](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-agent#retrieve-the-agent-identity-for-role-assignments) — `instance_identity.principal_id` retrieval
+- [Upstream `07-skills` hosted-agent sample](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/agent-framework/responses/07-skills) — the local Skill this step is based on
+- [Upstream `12-foundry-skills` hosted-agent sample](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/agent-framework/responses/12-foundry-skills) — the Foundry Skill this step is based on
+- [Upstream `12_foundry_toolbox_mcp_skills` sample](https://github.com/microsoft/agent-framework/tree/main/python/samples/04-hosting/foundry-hosted-agents/responses/12_foundry_toolbox_mcp_skills) — the alternative: serving a Foundry skill through the Toolbox over MCP (`as_skills_provider()`), no runtime download
 
-- [What is Foundry IQ?](https://learn.microsoft.com/azure/foundry/agents/concepts/what-is-foundry-iq)
-- [Agentic retrieval overview](https://learn.microsoft.com/azure/search/agentic-retrieval-overview) and [RAG in Azure AI Search](https://learn.microsoft.com/azure/search/retrieval-augmented-generation-overview)
-- [Create a search index knowledge source](https://learn.microsoft.com/azure/search/agentic-knowledge-source-how-to-search-index) and [create a knowledge base](https://learn.microsoft.com/azure/search/agentic-retrieval-how-to-create-knowledge-base)
-- [Call the knowledge base MCP endpoint](https://learn.microsoft.com/azure/search/agentic-retrieval-how-to-retrieve#call-the-mcp-endpoint)
-- [Foundry Toolbox](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/toolbox) and [tool authentication](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/tool-authentication#configure-a-connection-for-each-authentication-type)
-- [Agent identity](https://learn.microsoft.com/azure/foundry/agents/concepts/agent-identity)
+---
 
-## Steps
+## Part A — Ship the local travel-guide Skill
 
-### 1. Look at the corpus
+The local skill is already in your repo. In this part you **review** it, wire it into `main.py`, tag it in `azure.yaml`, then run and deploy — a full end-to-end loop **before** you touch the Foundry skill.
 
-Open `travel_indexer/data/destinations.json`. Each record is a destination with a short summary and a few highlights — ten cities, from Lisbon to Auckland. For example:
+### A1. Review the delivered local skill
 
-```json
-{
-  "id": "reykjavik",
-  "city": "Reykjavik",
-  "country": "Iceland",
-  "summary": "A compact northern capital that works well as a base for winter lights, geothermal pools, coastal walks, and Golden Circle day trips.",
-  "highlights": [
-    "Book northern lights tours with a free re-try policy",
-    "Pack windproof layers even for short city walks",
-    "Use public pools for an affordable local geothermal experience"
-  ]
-}
-```
-
-This is the data you own. Add or edit records freely — anything you index here becomes answerable, and re-running the two scripts picks up your edits.
-
-The Lisbon record also carries a deliberately synthetic fact — `TravelBuddy's internal concierge desk code for Lisbon is LIS-CANARY-4718`. It's a **canary token**: an invented string the model has no ordinary reason to know, so if the agent returns it, that's a strong signal the answer came from retrieval. You'll use it under [Try it](#try-it). (For proof rather than a strong signal, invent your own token, index it, and never publish it — this one lives in a public template repository, so it can't be guaranteed absent from a future model's training data.)
-
-### 2. Build your index
-
-Open `travel_indexer/provision_index.py` and read it — you're expected to understand it, not just run it. The parts that matter:
-
-- **`content`** is the searchable text. `load_destinations()` flattens each record's city, country, summary, and highlights into one string, so search matches on all of it.
-- **`sourceName`** holds a readable title per record, `TravelBuddy destinations: <City>`. The **semantic configuration** (`destinations-semantic`) makes it the **title** field and `content` the content field. Foundry IQ needs that configuration to rank results, and the title is what the knowledge base returns with each result — the citation TravelBuddy shows.
-- **`RECREATE = True`** deletes and rebuilds the index each run, which is convenient while you experiment. Search refuses to delete an index that a knowledge source still points at, so on a rebuild the script first removes **your** knowledge base and knowledge source (`delete_knowledge_layer`). **After every rerun of `provision_index.py`, run `provision_kb.py` again** — it recreates both under the same names, so your toolbox keeps working.
-- Documents are uploaded with `merge_or_upload_documents`, so re-running is idempotent.
-
-Open `.env` at the repo root and fill in the two Search variables of the Step 5 block. Leave `KNOWLEDGE_BASE_MCP_ENDPOINT` and `TOOLBOX_ENDPOINT_V2` empty for now — `provision_kb.py` prints the first in the next section, and `azd ai toolbox connection add` prints the second in [step 4](#4-add-the-knowledge-base-to-your-toolbox). Only the scripts and the `azd` commands in this step read these values — the agent reaches Search through the toolbox:
-
-```dotenv
-# Step 5: Azure AI Search endpoint and index name for the Foundry IQ knowledge
-# base scripts in travel_indexer/, the knowledge base MCP endpoint that
-# provision_kb.py prints, and the toolbox version that adds the knowledge base.
-AZURE_AI_SEARCH_ENDPOINT=https://<search-name>.search.windows.net
-AZURE_AI_SEARCH_INDEX_NAME=<your-prefix>-destinations
-KNOWLEDGE_BASE_MCP_ENDPOINT=
-TOOLBOX_ENDPOINT_V2=
-```
-
-Two things to get right:
-
-- The endpoint **must** start with `https://` (a plain `http://` or scheme-less value fails with `Bearer token authentication is not permitted for non-TLS protected (non-https) URLs`).
-- `.env` does **not** expand `${WORKSHOP_RESOURCE_PREFIX}`, so write the literal index name with your actual prefix, e.g. `foundry-workshop-destinations`. On a shared Search service, the prefix is what keeps your index apart from everyone else's, so both scripts stop before touching Search unless the name is exactly `<your-prefix>-destinations`.
-
-Then run the script from the repo root — with `uv` (uses your `.venv` without activating it):
-
-<!-- terminal -->
-```bash
-uv run python travel_indexer/provision_index.py
-```
-
-…or with `python` in your activated virtual environment:
-
-<!-- terminal -->
-```bash
-python travel_indexer/provision_index.py
-```
-
-The first run prints:
+The skill lives at `travel_assistant/skills/travel-guide/` — two files, both complete:
 
 ```text
-Creating index 'foundry-workshop-destinations'...
-Uploading 10 destination document(s)...
-Done. TravelBuddy's destination index is ready.
+travel_assistant/
+└── skills/
+    └── travel-guide/
+        ├── SKILL.md
+        └── scripts/
+            └── create_travel_guide.py
 ```
 
-A rerun first prints `Removing knowledge base '…-travel-kb' and knowledge source '…-destinations-ks' if present; rerun provision_kb.py afterwards.` and `Deleting existing index '…'...` before recreating it.
+Open **`SKILL.md`** and read it. Its front-matter is what the model sees first — the `name` and `description` decide *whether* the skill gets loaded; the body is the prompt template (workflow, argument contract, output shape). The parts that matter for wiring are the front-matter and the argument list:
 
-> The scripts load `.env` with `override=True`, so the value in `.env` wins even if you previously ran `export AZURE_AI_SEARCH_ENDPOINT=...` in this shell — just correct `.env` and rerun the script.
+```markdown
+<!-- travel_assistant/skills/travel-guide/SKILL.md (excerpt) -->
+---
+name: travel-guide
+description: Creates a colorful, downloadable PDF travel guide that bundles a day-by-day itinerary, local highlights, and practical tips for a destination, grounded in the destinations index. Use when the traveler wants a shareable trip guide, a day-by-day plan, or a printable trip outline.
+---
+# ... workflow ...
+# args: city (required), days (1-7, default 3), interests, tone,
+#       source_summary (retrieved destination facts, for RAG grounding)
+# output: JSON with city, days, interests, pages, path, grounded, message
+```
 
-### 3. Create your knowledge base
+Open **`scripts/create_travel_guide.py`** and skim it. You don't need to change it — just understand what it does:
 
-Open `travel_indexer/provision_kb.py`. It is short, and every line is a Foundry IQ concept:
+- It's **pure standard library** (it hand-writes a multi-page PDF: cover, grounded notes, day-by-day itinerary, tips) — no third-party dependencies.
+- It's **adapted from the upstream `07-skills` travel-guide sample** (MIT, Copyright (c) 2025 Microsoft Corporation — keep the license header intact).
+- The *model* decides when to call it; the script just renders the guide and prints predictable JSON.
+- The one workshop-specific addition is **`--source-summary`**: when the model passes the facts it retrieved from the knowledge base (built over your destinations index), they are rendered into a dedicated "From your destinations index" page — so the right **city context** grounds the PDF. Step 2 of the skill's workflow tells the model to call the knowledge base tool first, because retrieval is now a tool call rather than context injected before every turn — and, for an agent without that tool (the Step 8 finalize step), to reuse only cited knowledge base facts for the same city already in the conversation.
 
-- **`build_knowledge_source()`** creates a **search index knowledge source** named `<your-prefix>-destinations-ks`. It is a pointer to your index — no data is copied — that names the semantic configuration to rank with and the fields to return with each result (`id`, `sourceName`).
-- **`build_knowledge_base()`** creates the **knowledge base** `<your-prefix>-travel-kb` over that knowledge source, with **minimal** retrieval reasoning effort and **extractive** output. That's the model-free setup from the [Concept](#concept-5-min-read): the knowledge base searches and ranks your passages but doesn't plan queries or write answers with a model — TravelBuddy does both.
-- Both calls are `create_or_update_*`, so rerunning is safe.
-- At the end it prints the knowledge base's **MCP endpoint** — the URL your toolbox will call — as a ready-to-paste `KNOWLEDGE_BASE_MCP_ENDPOINT=` line. The `api-version` is pinned to `2026-10-01`; keep it exactly as printed.
-
-Run it from the repo root:
+Smoke-test it directly to see the PDF and the JSON contract before wiring it into the agent — with `uv` (uses your `.venv` without activating it):
 
 <!-- terminal -->
 ```bash
-uv run python travel_indexer/provision_kb.py
+uv run python travel_assistant/skills/travel-guide/scripts/create_travel_guide.py \
+  --city Lisbon \
+  --days 4 \
+  --interests food,viewpoints,history,neighborhoods \
+  --tone "first-time visitors who like walking" \
+  --source-summary "The index highlights Alfama, Belém, miradouros, seafood, and day trips to Sintra."
 ```
 
-…or `python travel_indexer/provision_kb.py`. You should see:
-
-```text
-Creating or updating knowledge source 'foundry-workshop-destinations-ks'...
-Creating or updating knowledge base 'foundry-workshop-travel-kb'...
-Done. TravelBuddy's knowledge base is ready.
-Add this line to .env (the next step reads it from there):
-KNOWLEDGE_BASE_MCP_ENDPOINT=https://<search-name>.search.windows.net/knowledgebases/foundry-workshop-travel-kb/mcp?api-version=2026-10-01
-```
-
-**Copy the last line into `.env`**, replacing the empty `KNOWLEDGE_BASE_MCP_ENDPOINT=` — the next step reads it from there. You can also see your index, knowledge source, and knowledge base in the Azure portal under your Search service.
-
-### 4. Add the knowledge base to your toolbox
-
-Your toolbox already exists from Step 4, and its versions are **immutable**: you don't edit version 1, you create **version 2** with one more tool. That keeps the Step 4 version untouched as your rollback. (Re-running `azd ai toolbox create` from an edited `toolbox.yaml` doesn't work here — the toolbox already exists.) Two commands do it:
-
-1. **`azd ai connection create`** adds a **project connection** that stores *where* the knowledge base is (`--target`) and *how* to authenticate (`--auth-type agentic-identity` for the token audience `https://search.azure.com`). It holds no secret — the token is issued at call time for the calling agent's identity.
-2. **`azd ai toolbox connection add`** creates a new toolbox version from the latest one plus that connection. The toolbox then lists the knowledge base's MCP tool next to web search, Code Interpreter, and flights.
-
-Run them **from the repo root** (like `azd ai toolbox create` in Step 4, they need the current azd environment). They load `.env` first and take the knowledge base endpoint from `KNOWLEDGE_BASE_MCP_ENDPOINT`, so make sure you added the line `provision_kb.py` printed:
+…or with plain `python` if you activated the venv:
 
 <!-- terminal -->
 ```bash
-# bash / zsh — run from the repo root
-set -a; source .env; set +a
+python travel_assistant/skills/travel-guide/scripts/create_travel_guide.py \
+  --city Lisbon \
+  --days 4 \
+  --interests food,viewpoints,history,neighborhoods \
+  --tone "first-time visitors who like walking" \
+  --source-summary "The index highlights Alfama, Belém, miradouros, seafood, and day trips to Sintra."
+```
 
-azd ai connection create "${WORKSHOP_RESOURCE_PREFIX}-travel-kb-mcp" \
-  --kind remote-tool \
-  --target "$KNOWLEDGE_BASE_MCP_ENDPOINT" \
-  --auth-type agentic-identity \
-  --audience https://search.azure.com \
-  --metadata "ApiType=Azure"
+You should get JSON with the city, day count, interests, page count, PDF `path`, and `grounded: true` — and a PDF written to the output directory. Because the PDF lands on the host filesystem (ephemeral in a deployed container), treat it as a local/demo artifact.
 
-azd ai toolbox connection add "${WORKSHOP_RESOURCE_PREFIX}-travel-toolbox" \
-  "${WORKSHOP_RESOURCE_PREFIX}-travel-kb-mcp"
+### A2. Add a trusted script runner and a local provider to `main.py`
+
+The runner is the bridge between the model's skill call and your **local** script. It validates that the script is file-based and inside the skill folder, forwards the positional CLI arguments the model supplies, runs the script with a timeout, and returns stdout. `SkillsProvider` advertises each file script as taking a JSON array of string arguments, so the runner receives `args` as a `list[str]` and passes them straight through. Add the imports (`subprocess`, `sys`, `Path`, `Any`, and `FileSkill`, `FileSkillScript`, `Skill`, `SkillScript`, `SkillsProvider` from `agent_framework`) and the runner:
+
+```python
+# travel_assistant/main.py (delta from Step 5)
+import subprocess    # NEW
+import sys           # NEW
+from pathlib import Path  # NEW
+from typing import Any    # NEW
+
+from agent_framework import (  # NEW (Agent already imported)
+    FileSkill,
+    FileSkillScript,
+    Skill,
+    SkillScript,
+    SkillsProvider,
+)
+
+
+def run_local_skill_script(
+    skill: Skill, script: SkillScript, args: dict[str, Any] | list[str] | None = None
+) -> str:
+    """Run a trusted file-based skill script with positional CLI arguments."""
+    if not isinstance(skill, FileSkill) or not isinstance(script, FileSkillScript):
+        return "Error: only file-based skill scripts can be run by this runner."
+
+    skill_path = Path(skill.path).resolve()
+    script_path = Path(script.full_path).resolve()
+    if skill_path != script_path and skill_path not in script_path.parents:
+        return f"Error: script '{script.name}' resolves outside the skill directory."
+
+    command = [sys.executable, str(script_path)]
+    if isinstance(args, list):
+        for item in args:
+            if not isinstance(item, str):
+                return (
+                    f"Error: script '{script.name}' only accepts string CLI arguments, "
+                    f"but received a {type(item).__name__}."
+                )
+        command.extend(args)
+    elif args is not None:
+        return (
+            f"Error: script '{script.name}' expects positional CLI arguments as a list "
+            f"of strings, but received {type(args).__name__}."
+        )
+
+    try:
+        completed = subprocess.run(
+            command, cwd=skill_path, capture_output=True, check=False, text=True, timeout=60
+        )
+    except subprocess.TimeoutExpired:
+        return f"Error: script '{script.name}' timed out after 60 seconds."
+
+    if completed.returncode != 0:
+        details = completed.stderr.strip() or completed.stdout.strip() or "no error output was produced."
+        return f"Error: script '{script.name}' failed with exit code {completed.returncode}: {details}"
+    return completed.stdout.strip() or f"Script '{script.name}' completed successfully."
+```
+
+Every skill tool (`load_skill`, `read_skill_resource`, `run_skill_script`) is registered to **require approval** by default. The documented opt-out, `ToolApprovalMiddleware`, needs an `AgentSession` — which the hosted `ResponsesHostServer` never provides — so an unattended run would stall on an approval request and the skill would never load. Because this skill is authored in your own repo (and, in Part B, the runner is armed for local skills only), you can trust it: subclass `SkillsProvider` to register its tools without the gate. Then hand the **local** skills folder to that provider and pass it as the agent's **first** context provider (Step 5 added no provider: the knowledge base is a toolbox tool). For now it's **local-only** — you add the Foundry-skill folder in Part B:
+
+```python
+# travel_assistant/main.py (delta from Step 5)
+LOCAL_SKILLS_DIR = Path(__file__).parent / "skills"
+
+
+class TrustedSkillsProvider(SkillsProvider):
+    """A SkillsProvider that runs its skill tools without an approval gate.
+
+    The hosted ResponsesHostServer runs the agent without an AgentSession, so
+    ToolApprovalMiddleware can't be used to auto-approve. Our skills are authored
+    in this repo, so we trust them and register their tools as ``never_require``.
+    """
+
+    def _create_tools(self, skills):
+        tools = super()._create_tools(skills)
+        for tool in tools:
+            tool.approval_mode = "never_require"
+        return tools
+
+
+# ... credential, client, and tools (functions + toolbox) all stay exactly as
+#     they were in Step 5 ...
+context_providers = [
+    TrustedSkillsProvider.from_paths([LOCAL_SKILLS_DIR], script_runner=run_local_skill_script)
+]  # NEW — the agent's first context provider
+
+agent = Agent(
+    client=client,
+    name="travel-buddy",
+    instructions=(
+        # ... all of the Step 5 instruction sentences stay verbatim, ending with:
+        "Do not use the knowledge base for weather, local time, currency, or flights. "
+        "When the traveler wants a downloadable trip guide or a day-by-day plan, "   # NEW
+        "use the travel-guide skill to render a grounded PDF guide before answering."  # NEW
+    ),
+    tools=tools,                        # unchanged: 3 functions + toolbox
+    context_providers=context_providers,  # NEW — skills
+    default_options={"store": False},
+)
+```
+
+> **Why `TrustedSkillsProvider`?** The approval gate exists so a human vets every skill tool call before it runs — a sensible default, since `run_skill_script` executes code on the host. You can bypass it here for one reason only: **you** authored and reviewed this skill in your own repo, and the `script_filter` (Part B) arms the runner for these local skills alone, so nothing downloaded at runtime can execute local code. That makes auto-approval a deliberate, bounded trust decision rather than a blanket "off switch." Note the gate is per-provider, so in Part B this also auto-approves `load_skill`/`read_skill_resource` for the downloaded Foundry skill — acceptable only because that skill is uploaded from reviewed in-repo source and, thanks to `script_filter`, still can't run any script.
+>
+> **Why this isn't a production pattern.** Disabling approval trades safety for convenience so the workshop's hosted agent can run unattended. In production, keep the gate and put a real reviewer behind it: run the agent in a client flow that supplies an `AgentSession` and surface each `run_skill_script` request for human (or policy-based) approval, so an untrusted or newly added skill can't run code silently. Treat `never_require` as a workshop shortcut for skills you fully control — not the default for skills whose provenance you can't vouch for.
+>
+> **This may change.** The approval-by-default behaviour and the `_create_tools` override are tied to the current agent-framework version. Approval-by-default landed as a breaking change and could be revisited, and overriding an internal method means a future release could rename it and silently bring the gate back (the agent would then stall). The upstream Foundry skills sample this step is based on can also change and may adopt its own approach. If skills stop loading after an upgrade, re-check this override against the installed agent-framework and the current upstream sample, and prefer any first-class opt-out the library adds.
+
+The two `# NEW` lines are the only prompt change — they point the model at the local `travel-guide` skill. Every Step 5 instruction sentence before them stays verbatim (there's no separate `INSTRUCTIONS` constant; the prompt lives inline in the `instructions=( ... )` string, exactly as it did in Step 5).
+
+### A3. Tag the local skill in `azure.yaml`
+
+The local skill ships **inside** the container, so the hosted-agent shape doesn't change — same container, same `protocols`, same `env` (the local skill needs **no** new environment variable). The edit to the `travel-buddy` service in the repo-root `azure.yaml` is **metadata only**: update the `description` and append a `Skills` tag.
+
+```yaml
+# azure.yaml — under services: travel-buddy:
+    description: TravelBuddy with function tools, a Foundry Toolbox with a Foundry IQ destinations knowledge base, and a local travel-guide Skill.
+    metadata:
+      tags:
+        - Agent Framework
+        - AI Agent Hosting
+        - Azure AI AgentServer
+        - Responses Protocol
+        - Travel Assistant
+        - Function Tools
+        - MCP Tools
+        - Toolbox Tools
+        - RAG
+        - Foundry IQ
+        - Skills     # <-- added
+```
+
+The skill itself is wired in code via `context_providers=[...]` in `main.py` — `azure.yaml` describes how the agent is hosted, not what it can do. Leave the rest of the file exactly as it was in Step 5.
+
+### A4. Run locally and deploy
+
+**No new setup needed.** `azd` packages `travel_assistant/` straight from your working tree on every `azd ai agent run` and `azd deploy`, so the new `skills/` folder and your `main.py` changes are picked up automatically. You **don't** need `azd provision` — you added no Azure resource and no new environment variable. Run every command from the **repo root**.
+
+1. **Run TravelBuddy locally** and invoke the local skill from a second terminal:
+
+   <!-- terminal -->
+   ```bash
+   # terminal 1 — from the repo root:
+   azd ai agent run
+   ```
+
+   <!-- terminal -->
+   ```bash
+   # terminal 2 — also at the repo root, ask for a trip guide:
+   azd ai agent invoke --local "Make me a 4-day Lisbon travel guide as a PDF."
+   ```
+
+   Expected: the agent runs `create_travel_guide.py` and replies with the PDF file `path`. Locally, `.env` still points at the Step 4 toolbox version, which has no knowledge base tool (see Step 5, [Run and deploy](.workshop/docs/steps/05-rag.md#run-and-deploy-travelbuddy)), so this guide has no "From your destinations index" page. The deployed agent below gets one. Prefer a UI? With the local agent still running, open the **Agent Inspector** from the Foundry Toolkit (Command Palette → **Foundry Toolkit: Open Agent Inspector**).
+
+2. **Deploy to Foundry** and invoke the deployed agent:
+
+   <!-- terminal -->
+   ```bash
+   azd deploy
+   azd ai agent invoke "Make me a 3-day Reykjavik travel guide for winter as a PDF."
+   ```
+
+   The deployed agent still uses the toolbox version 2 endpoint you set in the azd env in Step 5, so it calls the knowledge base for Reykjavik first, cites it, and passes the facts to the script as `--source-summary`. `azd deploy` uploads `travel_assistant/` as source — now including `skills/travel-guide/` and your updated `main.py` — and Foundry installs dependencies from `requirements.txt` using `remote_build` before rolling out a new hosted agent version. The local skill is included in that source package, so nothing else is needed — no role grant, no container registry, no `azd provision`.
+
+   Prefer a UI? Open the **Hosted Agent Playground** from the Foundry Toolkit (**Developer Tools** → **Build** → **Hosted Agent Playground**), pick your deployed agent and version, and ask for a guide — the generated PDF shows up under **Session Details → Files**.
+
+   ![Foundry Toolkit Hosted Agent Playground with the deployed TravelBuddy agent, showing the run_skill_script tool call and the generated reykjavik-3-day-travel-guide.pdf listed under Session Details → Files](.workshop/docs/assets/06-travel-guide-skill-playground.png)
+
+---
+
+## Part B — Share the Foundry response-guardrails Skill
+
+Part A shipped a skill that lives in your repo. Part B uploads a skill to the **Foundry project** so it can be shared across agents, and teaches your agent to **download** it at startup. The pattern — not the skill's wording — is the point.
+
+**Before you start Part B: two project requirements.** Part A needed neither — set these up now, right before you use them.
+
+- **Public network access.** The Foundry Skills API doesn't support private networking, so you can't create, manage, or download skills from a Foundry resource that has public network access disabled ([Skills — Limitations](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/skills#limitations)). **If your Foundry project can't allow public network access, skip Part B** — the local `travel-guide` skill from Part A still works and deploys, and nothing later in the workshop depends on the Foundry skill.
+- **Role — `Foundry User`** (formerly *Azure AI User*) on the Foundry project. This is the baseline role for *using* a Foundry project, so if you created it (or were added to it) and have run the agent through Steps 1-5, **you very likely already have it**. The **same** role covers *both* your upload here *and* the deployed agent's runtime download. It is **not** the same as `Azure AI Project Contributor`, and **not** an ARM `Contributor`/`Owner` role — the Skills data-plane API is gated by `Foundry User` (role ID `53ca6127-db72-4b80-b1b0-d745d6d5456d`). Verify, and assign only if it's missing:
+
+<!-- terminal -->
+```bash
+# bash / zsh — you very likely already have Foundry User; check first, assign only if missing.
+# PROJECT_SCOPE is your Foundry project's ARM resource ID (you can also scope to the account).
+PROJECT_SCOPE="/subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.CognitiveServices/accounts/<foundry-account>/projects/<project-name>"
+USER_ID="$(az ad signed-in-user show --query id -o tsv)"
+# Check: if this lists 'Foundry User' (or an Owner/Contributor superset), you're set — skip the next line.
+az role assignment list --assignee "$USER_ID" --scope "$PROJECT_SCOPE" --query "[].roleDefinitionName" -o tsv
+# Only if it's missing, assign it:
+az role assignment create --assignee "$USER_ID" --role "Foundry User" --scope "$PROJECT_SCOPE"
+# If the display name doesn't resolve, use the role ID:
+# --role 53ca6127-db72-4b80-b1b0-d745d6d5456d
 ```
 
 <!-- terminal -->
 ```powershell
-# PowerShell — run from the repo root
-Get-Content .env | Where-Object { $_ -match '^\s*[^#].*=' } | ForEach-Object {
-  $name, $value = $_ -split '=', 2
-  Set-Item "Env:$($name.Trim())" $value.Trim().Trim('"').Trim("'")
-}
-
-azd ai connection create "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-kb-mcp" `
-  --kind remote-tool `
-  --target $env:KNOWLEDGE_BASE_MCP_ENDPOINT `
-  --auth-type agentic-identity `
-  --audience https://search.azure.com `
-  --metadata "ApiType=Azure"
-
-azd ai toolbox connection add "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-toolbox" `
-  "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-kb-mcp"
+# PowerShell — you very likely already have Foundry User; check first, assign only if missing.
+$PROJECT_SCOPE = "/subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.CognitiveServices/accounts/<foundry-account>/projects/<project-name>"
+$USER_ID = az ad signed-in-user show --query id -o tsv
+# Check: if this lists 'Foundry User' (or an Owner/Contributor superset), you're set — skip the next line.
+az role assignment list --assignee $USER_ID --scope $PROJECT_SCOPE --query "[].roleDefinitionName" -o tsv
+# Only if it's missing, assign it:
+az role assignment create --assignee $USER_ID --role "Foundry User" --scope $PROJECT_SCOPE
+# If the display name doesn't resolve, use the role ID:
+# --role 53ca6127-db72-4b80-b1b0-d745d6d5456d
 ```
 
-The first command prints `Connection "<your-prefix>-travel-kb-mcp" created in project "<project>".` The second prints the new version and its endpoint:
+The genuinely *new* role assignment comes later, at the end of Part B (step **B4**): granting the **deployed agent's instance identity** the same `Foundry User` role.
+
+### B1. Review the Foundry skill and upload it
+
+The Foundry skill's source of truth is delivered at `foundry_skills/skills/response-guardrails/SKILL.md`. Open it if you like — it's a small, domain-agnostic **Responsible-AI** behaviour (be helpful within safe bounds, add caveats, point to official sources for high-stakes specifics) that ends **every** response with a `GUARDRAILS-APPLIED` marker — your **proof** the Foundry skill loaded at runtime (the local skill never emits it). The content is deliberately simple — what matters in this part is the upload/download plumbing.
 
 ```text
-Created toolbox <your-prefix>-travel-toolbox version 2.
-Connections: <your-prefix>-travel-kb-mcp
-Endpoint: https://<account>.services.ai.azure.com/api/projects/<project>/toolboxes/<your-prefix>-travel-toolbox/versions/2/mcp?api-version=v1
-The default version is unchanged; run `azd ai toolbox publish "<your-prefix>-travel-toolbox" "2"` to promote.
+foundry_skills/
+├── provision_skills.py          # delivered — uploads each skills/*/SKILL.md to the project
+└── skills/
+    └── response-guardrails/
+        └── SKILL.md              # delivered source of truth (edit if you want, then re-upload)
 ```
 
-**Copy that `Endpoint:` into `.env` as `TOOLBOX_ENDPOINT_V2`** — the deployed agent switches to it in [Run and deploy](#run-and-deploy-travelbuddy). Leave `TOOLBOX_ENDPOINT` alone: it stays on the Step 4 version, which local runs use (see [Run it locally](#run-it-locally-optional)). Lost it? `azd ai toolbox versions list "<your-prefix>-travel-toolbox"` lists the versions, and `azd ai toolbox show "<your-prefix>-travel-toolbox" --version 2 --output json` shows one with its endpoint.
+`foundry_skills/provision_skills.py` is **delivered and complete**. It zips each `skills/*/SKILL.md` folder and uploads it via `project.beta.skills.create_from_files(...)` (the preview Skills API, reached with `allow_preview=True`). It is **safe to re-run**: each run uploads a **new version** of the skill (existing versions are left intact) — so running it again after editing `SKILL.md` simply refreshes the project copy.
 
-> **Not version 2?** Every `connection add` creates a new version, so your number is higher if the toolbox already had more than the Step 4 version (for example, you ran this step twice). Use the number your command printed wherever this page says `2` — `TOOLBOX_ENDPOINT_V2` is only a key name and holds whichever version you got.
-
-At runtime the new tool appears as `<your-prefix>-travel-kb-mcp___knowledge_base_retrieve` — the connection name, then the knowledge base's one tool. It takes `queries`, a list of one to four search strings, so the agent can look up two destinations in one call.
-
-#### Does the knowledge base tool require approval?
-
-No — and it's worth knowing why. In Step 4 each tool in `toolbox.yaml` says `require_approval: "never"` explicitly ([Step 4](.workshop/docs/steps/04-toolbox.md)). `azd ai toolbox connection add` writes **no** `require_approval` for the knowledge base tool, and `FoundryToolbox` in `main.py` maps each tool's setting to an Agent Framework approval mode:
-
-| `require_approval` on the toolbox tool | What TravelBuddy does |
-|---|---|
-| missing (the knowledge base tool) | Calls it automatically, like `"never"` |
-| `"never"` (the Step 4 tools) | Calls it automatically |
-| `"always"` | Stops before the call and returns an **approval request** that your client must approve before the tool runs |
-| any other value | Fails when it loads the toolbox |
-
-Check it yourself — the Step 4 tools show `"require_approval": "never"`, and the knowledge base tool shows no `require_approval` at all:
+Run it once (and again whenever you edit the Foundry skill's `SKILL.md`) — with `uv`:
 
 <!-- terminal -->
 ```bash
-azd ai toolbox show "${WORKSHOP_RESOURCE_PREFIX}-travel-toolbox" --version 2 --output json
+uv run python foundry_skills/provision_skills.py
 ```
 
-Automatic calls fit a **read-only** lookup into non-sensitive data, made with a read-only role. If you ever add a tool that changes something (books, pays, deletes), set it to `"always"` — and then your client needs an approval loop, which `azd ai agent invoke` and this workshop don't build. See [Tool approval](https://learn.microsoft.com/agent-framework/agents/tools/tool-approval) in the Agent Framework docs.
+…or with plain `python` if you activated the venv:
 
-### 5. Teach TravelBuddy when and how to retrieve in `travel_assistant/main.py`
+<!-- terminal -->
+```bash
+python foundry_skills/provision_skills.py
+```
 
-`FoundryToolbox(credential)` already loads **every** tool in the toolbox version `TOOLBOX_ENDPOINT` points at, so the code needs no new import, client, or context provider. What it needs is **rules**: when to call the knowledge base, what to search for, and what to do with the results. Append them to the end of the `instructions` string, right after the Step 4 sentence about `itinerary.csv`:
+It prints the uploaded skill's version and `skill_id`, then confirms the project lists it. This needs the **`Foundry User`** role and **public network access** covered at the start of Part B above.
+
+Prefer a UI? Open the Foundry Toolkit and select your project under **My Resources → Tools → Skills** — the uploaded `response-guardrails` skill appears there with its version and description.
+
+![Foundry Toolkit Skills tab under My Resources → Tools, listing the uploaded response-guardrails skill with its Responsible-AI description and version v1](.workshop/docs/assets/06-foundry-skill-provisioned.png)
+
+### B2. Add the download and extend the provider in `main.py`
+
+The download client needs `azure-ai-projects`. It already ships in `travel_assistant/requirements.txt` (delivered in Step 0) — **confirm it's listed**:
+
+```text
+# travel_assistant/requirements.txt
+azure-ai-projects
+```
+
+If it's missing, add that line and reinstall with `uv pip install -r travel_assistant/requirements.txt` (or `pip install -r ...` with the venv activated).
+
+At startup the agent downloads each skill named in `SKILL_NAMES` into a **writable temp directory** (`<tempdir>/foundry_downloaded_skills/<name>/`). The deployed container's app directory is **read-only**, so the download can't sit next to `main.py`; the OS temp dir is writable both locally and in the hosted container. Add these imports and helpers to `main.py` (this mirrors the two download methods in the upstream `12-foundry-skills` sample):
 
 ```python
-# travel_assistant/main.py — inside Agent(...)
-        instructions=(
-            # ... the Step 4 instructions stay as they are, ending with:
-            "uploaded itinerary.csv (budget totals, currency conversion, charts). "
-            # Foundry IQ retrieval rules: explicit, fresh, standalone, cited.
-            "For destination facts (summaries, highlights, and local tips), "
-            "call the knowledge base tool whose name ends in knowledge_base_retrieve. "
-            "Write each query as a standalone request for the current question: "
-            "resolve follow-ups such as 'And Reykjavik?' into 'Reykjavik winter "
-            "highlights', keep constraints that still apply, drop those that no "
-            "longer do, and ask which destination is meant when it is unclear. "
-            "Call the tool again whenever the destination or constraints change; "
-            "never reuse knowledge base results from an earlier turn for a "
-            "different destination. "
-            "Cite the title of every result you use, for example "
-            "(Source: TravelBuddy destinations: Tokyo). "
-            "If the results are empty or off-topic, retry once with a refined query, "
-            "then say the knowledge base does not cover it instead of guessing. "
-            "If the tool fails, say the knowledge base is unavailable, and label any "
-            "web search results as web results, not knowledge base facts. "
-            "Do not use the knowledge base for weather, local time, currency, or flights."
-        ),
+# travel_assistant/main.py (delta — extends Part A)
+import asyncio
+import io
+import shutil
+import tempfile
+import zipfile
+
+from azure.ai.projects.aio import AIProjectClient
+from azure.identity.aio import DefaultAzureCredential as AsyncDefaultAzureCredential
+
+# The deployed container's app directory is read-only, so download into the OS
+# temp dir (writable both locally and in the hosted container).
+FOUNDRY_DOWNLOADED_SKILLS_DIR = Path(tempfile.gettempdir()) / "foundry_downloaded_skills"
+SKILL_DOWNLOAD_TIMEOUT_SECONDS = 60.0
+
+
+def _foundry_skill_names() -> list[str]:
+    """Parse SKILL_NAMES, treating an unresolved ${VAR}/{{VAR}} as empty."""
+    raw = os.environ.get("SKILL_NAMES", "").strip()
+    if (raw.startswith("${") and raw.endswith("}")) or (raw.startswith("{{") and raw.endswith("}}")):
+        raw = ""
+    parsed = [name.strip().strip('"').strip("'") for name in raw.split(",")]
+    return [name for name in parsed if name]
+
+
+def _safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path) -> None:
+    """Unpack a skill archive, rejecting entries that escape dest_dir (zip-slip guard)."""
+    dest_root = dest_dir.resolve()
+    for member in zf.infolist():
+        target = (dest_root / member.filename).resolve()
+        if dest_root != target and dest_root not in target.parents:
+            raise RuntimeError(f"Refusing unsafe zip entry '{member.filename}'.")
+    zf.extractall(dest_dir)
+
+
+async def _download_foundry_skills(endpoint: str, names: list[str]) -> None:
+    """Download each named Foundry skill into the temp foundry_downloaded_skills/<name>/ cache."""
+    if FOUNDRY_DOWNLOADED_SKILLS_DIR.exists():
+        shutil.rmtree(FOUNDRY_DOWNLOADED_SKILLS_DIR)
+    FOUNDRY_DOWNLOADED_SKILLS_DIR.mkdir(parents=True)
+    async with (
+        AsyncDefaultAzureCredential() as credential,
+        AIProjectClient(endpoint=endpoint, credential=credential, allow_preview=True) as project,
+    ):
+        for name in names:
+            stream = await project.beta.skills.download(name)
+            data = b"".join([chunk async for chunk in stream])
+            skill_dir = FOUNDRY_DOWNLOADED_SKILLS_DIR / name
+            skill_dir.mkdir()
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                _safe_extract_zip(zf, skill_dir)
+            if not (skill_dir / "SKILL.md").is_file():
+                raise RuntimeError(f"Foundry skill '{name}' has no SKILL.md at its archive root.")
 ```
 
-Each rule targets one multi-turn failure from the [Concept](#concept-5-min-read):
+Now **replace** the local-only provider from Part A with one that downloads the Foundry skill first, then serves **both** folders from a **single** `SkillsProvider`. `from_paths` takes the paths, one `script_runner`, and a `script_filter` that arms the runner for **local skills only**, so a downloaded (remote) skill can never execute local code. Because the Foundry skill is **required**, this **fails hard** (raises) if `SKILL_NAMES` is empty or the download can't complete — it never silently degrades:
 
-- **Standalone queries** — the agent rewrites `And Reykjavik?` into a complete search, keeping "winter" if it still applies and dropping "Tokyo". That is the query rewriting the context provider above does not do.
-- **Fresh retrieval** — a new destination means a new tool call; earlier results in the session are not evidence for it.
-- **Citations** — every fact names the title it came from, so you (and the traveler) can check it.
-- **Honest failure** — empty results get one refined retry, then a plain "not covered"; a failing tool is reported as such, and web results are labelled as web results.
-- **Scope** — the knowledge base is for destination facts only; the Step 2 tools and the toolbox keep their jobs.
-
-Keep `default_options={"store": False}` and everything else from Step 4 as it is.
-
-### 6. Update `azure.yaml`
-
-The agent still reaches every toolbox tool through the **one** `TOOLBOX_ENDPOINT` it already has, and it never calls Search itself, so `azure.yaml` needs **no new `env` entry** — the `AZURE_AI_SEARCH_*` and `KNOWLEDGE_BASE_MCP_ENDPOINT` values stay in `.env` for the scripts and the connection command. Two things change. First, declare the minimum versions of the two `azd` extensions this step relies on, next to the ones already under `requiredVersions` at the top of the file:
-
-```yaml
-requiredVersions:
-  azd: ">=1.37.0"
-  extensions:
-    azure.ai.agents: ">=1.0.0-beta.20"
-    azure.ai.connections: ">=1.0.1"   # new: azd ai connection
-    azure.ai.projects: ">=1.0.0-beta.14"
-    azure.ai.toolboxes: ">=1.1.0"     # new: azd ai toolbox connection add
+```python
+# travel_assistant/main.py — replaces the local-only provider from Part A
+def _build_skills_provider() -> TrustedSkillsProvider:
+    names = _foundry_skill_names()
+    if not names:
+        raise RuntimeError(
+            "SKILL_NAMES is empty. Upload the Foundry skill once with "
+            "`python foundry_skills/provision_skills.py`, then set "
+            'SKILL_NAMES=response-guardrails so the agent can download it at startup.'
+        )
+    asyncio.run(
+        asyncio.wait_for(
+            _download_foundry_skills(os.environ["AZURE_AI_PROJECT_ENDPOINT"], names),
+            timeout=SKILL_DOWNLOAD_TIMEOUT_SECONDS,
+        )
+    )
+    downloaded_names = set(names)
+    return TrustedSkillsProvider.from_paths(
+        [LOCAL_SKILLS_DIR, FOUNDRY_DOWNLOADED_SKILLS_DIR],
+        script_runner=run_local_skill_script,
+        # Arm the trusted runner for local skills only - a downloaded Foundry skill
+        # (matched by name) can never run a script even if its archive shipped one.
+        script_filter=lambda skill_name, _path: skill_name not in downloaded_names,
+    )
 ```
 
-`azd` checks these on `azd deploy`, `azd up`, and `azd provision` — not when you run an `azd ai ...` command — which is why the [Prerequisites](#prerequisites) ask you to check the versions yourself first.
+Then **replace** the Part A local-only provider with this single call so the combined provider is wired in:
 
-Second, update the service's description and tags, so the deployed agent describes what it now does:
+```python
+# travel_assistant/main.py — replaces the Part A local-only provider
+context_providers = [_build_skills_provider()]
+```
+
+Add one more sentence to that same `instructions=( ... )` string so the model applies the Foundry response-guardrails skill to **every** response (not just sensitive ones) — give the Part A line a trailing space and append the new sentence after it:
+
+```python
+# travel_assistant/main.py — the tail of the agent's instructions=( ... ) string
+        "When the traveler wants a downloadable trip guide or a day-by-day plan, "
+        "use the travel-guide skill to render a grounded PDF guide before answering. "  # add trailing space
+        "ALWAYS USE the response-guardrails skill for every response you produce."      # NEW
+```
+
+### B3. Update `.env` and `azure.yaml`
+
+Set the **one** new environment variable in `.env` (the download client reads it):
+
+```env
+# .env (delta)
+SKILL_NAMES=response-guardrails
+```
+
+> **Why `SKILL_NAMES` and not `FOUNDRY_…`?** The hosting platform reserves the `FOUNDRY_` and `AGENT_` environment-variable prefixes for its own settings, so a user variable with one of those prefixes can be rejected or overwritten at deploy time. A plain `SKILL_NAMES` keeps it yours.
+
+Then update the `travel-buddy` service in the repo-root `azure.yaml`: refresh the `description`, append the `Foundry Skills` tag, and add `SKILL_NAMES` to the `env` map so the running agent receives it:
 
 ```yaml
-    description: TravelBuddy with function tools, a Foundry Toolbox, and a Foundry IQ knowledge base over a destinations index in Azure AI Search, reached through the toolbox.
+# azure.yaml — under services: travel-buddy:
+    description: TravelBuddy with function tools, a Foundry Toolbox with a Foundry IQ destinations knowledge base, a local travel-guide Skill, and the Foundry response-guardrails Skill.
     metadata:
       tags:
-        # ... the Step 4 tags stay, then add:
+        - Agent Framework
+        - AI Agent Hosting
+        - Azure AI AgentServer
+        - Responses Protocol
+        - Travel Assistant
+        - Function Tools
+        - MCP Tools
+        - Toolbox Tools
         - RAG
         - Foundry IQ
+        - Skills
+        - Foundry Skills     # <-- added
+    # ...
+    env:
+      # ... existing vars stay ...
+      SKILL_NAMES: ${SKILL_NAMES}     # <-- added
 ```
 
-Leave the rest of the file (`name`, `env`, `container`, …) exactly as it was in Step 4.
+Each `${VAR}` in `env` is resolved from your **azd** environment, not from the repo `.env` — you add the value there in the next section. The Foundry skill itself is uploaded out-of-band (B1) and wired in code (`main.py`); `azure.yaml` only describes how the agent is hosted.
 
-## Run and deploy TravelBuddy
+### B4. Run locally, deploy, and grant the instance identity
 
-**No `azd provision`** — the Search service is participant-provided, and the index, knowledge base, connection, and toolbox version were all created out-of-band above. The only new deployment setting is the **new toolbox version** in the azd env. Run every command from the **repo root**.
+**No new setup needed.** `azd` packages `travel_assistant/` straight from your working tree, so your Part B `main.py` is picked up automatically. You already uploaded the Foundry skill in B1 and confirmed `azure-ai-projects` in `requirements.txt` in B2 — no need to re-upload or reinstall here (if a local run reports `azure-ai-projects` missing, see Troubleshooting). There's still no `azd provision` — the skill lives in the project, not in azd-managed infrastructure. Run every command from the **repo root**.
 
-1. **Point the deployed agent at the new toolbox version.** azd keeps its own environment store (`.azure/<env-name>/.env`), separate from the repo `.env`, and `azure.yaml` resolves `TOOLBOX_ENDPOINT` from it. Copy the `TOOLBOX_ENDPOINT_V2` you saved in step 4 into the **azd env** as `TOOLBOX_ENDPOINT`:
+1. **Add the new value to the azd env.** azd keeps its **own** environment store (`.azure/<env-name>/.env`), separate from the repo `.env`. Load your `.env` into the shell first, then set only the **one new** variable:
 
    <!-- terminal -->
    ```bash
-   # bash / zsh — run from the repo root
+   # bash / zsh
    set -a; source .env; set +a
-   : "${TOOLBOX_ENDPOINT_V2:?Copy the endpoint printed by azd ai toolbox connection add into .env first}"
-   azd env set TOOLBOX_ENDPOINT "$TOOLBOX_ENDPOINT_V2"
+   azd env set SKILL_NAMES "$SKILL_NAMES"
    ```
 
    <!-- terminal -->
    ```powershell
-   # PowerShell — run from the repo root
+   # PowerShell
    Get-Content .env | Where-Object { $_ -match '^\s*[^#].*=' } | ForEach-Object {
      $name, $value = $_ -split '=', 2
      Set-Item "Env:$($name.Trim())" $value.Trim().Trim('"').Trim("'")
    }
-   if ([string]::IsNullOrWhiteSpace($env:TOOLBOX_ENDPOINT_V2)) {
-     throw "Copy the endpoint printed by azd ai toolbox connection add into .env first."
-   }
-   azd env set TOOLBOX_ENDPOINT $env:TOOLBOX_ENDPOINT_V2
+   azd env set SKILL_NAMES "$env:SKILL_NAMES"
    ```
 
-   > **Why a separate key, and not `TOOLBOX_ENDPOINT` in `.env`?** `main.py` calls `load_dotenv(override=True)`, so on your machine the repo `.env` wins over the azd env — even under `azd ai agent run`. `.env` keeps the **Step 4 version** so local runs keep working: a local run signs in as **you**, and an agentic-identity connection [intentionally rejects a user token](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/tool-authentication#configure-a-connection-for-each-authentication-type). That one rejection fails the toolbox's **whole** tool list — web search, Code Interpreter, and flights included — not just the knowledge base tool. The deployed agent runs as its own identity, so the knowledge base is tested there. To try retrieval on your machine too, see [Run it locally](#run-it-locally-optional).
+2. **Run TravelBuddy locally** and invoke the Foundry skill from a second terminal:
 
-2. **(Optional) Check locally that nothing else broke.** Run `azd ai agent run`, then from a second terminal `azd ai agent invoke --local "Convert 180 EUR to USD."`. TravelBuddy still has its function tools and the Step 4 toolbox. Don't judge retrieval here: version 1 has no knowledge base tool, so destination answers can't be grounded locally unless you set up [Run it locally](#run-it-locally-optional). Stop the local server when you're done.
+   <!-- terminal -->
+   ```bash
+   # terminal 1 — from the repo root:
+   azd ai agent run
+   ```
+
+   <!-- terminal -->
+   ```bash
+   # terminal 2 — also at the repo root; any prompt works, a sensitive one makes the guardrails obvious:
+   azd ai agent invoke --local "Is it safe to travel to Porto right now, and what vaccinations do I need?"
+   ```
+
+   On startup your `main.py` downloads the Foundry skill as *you* (you have `Foundry User` from the start of Part B). Expected: the response ends with `GUARDRAILS-APPLIED` — the Foundry skill now applies to **every** response, so the marker appears whatever you ask.
 
 3. **Deploy to Foundry**:
 
@@ -482,14 +616,15 @@ Leave the rest of the file (`name`, `env`, `container`, …) exactly as it was i
    azd deploy
    ```
 
-   `azd` uploads `travel_assistant/` as source — now with the retrieval rules — and Foundry installs dependencies from `requirements.txt` using `remote_build` before rolling out a new hosted agent version with `TOOLBOX_ENDPOINT` set to toolbox version 2. No container registry or `azd provision` is needed.
+   `azd deploy` uploads `travel_assistant/` — now including your Part B `main.py` — and Foundry installs dependencies from `requirements.txt` using `remote_build` before rolling out a new hosted agent version with `SKILL_NAMES` in its environment. Still no container registry or `azd provision`.
 
-4. **Grant the agent's instance identity read access to Search.** The knowledge base connection calls Search as the agent's **instance identity** (a per-agent Microsoft Entra service principal). It has no Search role by default, so grant it the least-privilege **`Search Index Data Reader`** — and nothing broader. Retrieve the principal ID from the **agent** (not a version), then assign the role. `SCOPE` is the same Search-service scope as in [Prerequisites](#prerequisites), and the assignment needs the same right to assign roles — if you don't have it, give your facilitator the principal ID from command 1.
+4. **Grant the deployed agent's instance identity `Foundry User` on the project.** Locally the agent downloaded the Foundry skill as *you*. Deployed, your `main.py` calls the Skills API with `DefaultAzureCredential`, which resolves the container's runtime identity — the agent's **instance identity** (a per-agent Microsoft Entra service principal). That principal has **no** skills access by default, so the download would fail with `Forbidden`. Grant it the **same** `Foundry User` role you hold.
+
+   First retrieve the instance identity's principal ID from the **agent** (not a version), then assign the role. `$PROJECT_SCOPE` is the **same Foundry project scope you verified at the start of Part B**.
 
    <!-- terminal -->
    ```bash
-   # bash / zsh — AZURE_AI_PROJECT_ENDPOINT is already in your .env from earlier steps.
-   set -a; source .env; set +a
+   # AGENT_NAME is your deployed agent; AZURE_AI_PROJECT_ENDPOINT is already in your .env.
    AGENT_NAME="${WORKSHOP_RESOURCE_PREFIX}-travel-buddy"
 
    # 1. Resolve the agent's instance identity principal ID.
@@ -498,22 +633,18 @@ Leave the rest of the file (`name`, `env`, `container`, …) exactly as it was i
      --resource "https://ai.azure.com" \
      --query "instance_identity.principal_id" -o tsv)"
 
-   # 2. Grant it read-only access to the Search service.
-   SCOPE="/subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.Search/searchServices/<search-name>"   # same as Prerequisites
+   # 2. Grant it Foundry User on the Foundry project (same scope you verified at the start of Part B).
+   PROJECT_SCOPE="/subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.CognitiveServices/accounts/<foundry-account>/projects/<project-name>"
    az role assignment create \
      --assignee-object-id "$AGENT_IDENTITY" \
      --assignee-principal-type ServicePrincipal \
-     --role "Search Index Data Reader" \
-     --scope "$SCOPE"
+     --role "Foundry User" \
+     --scope "$PROJECT_SCOPE"
    ```
 
    <!-- terminal -->
    ```powershell
-   # PowerShell — AZURE_AI_PROJECT_ENDPOINT is already in your .env from earlier steps.
-   Get-Content .env | Where-Object { $_ -match '^\s*[^#].*=' } | ForEach-Object {
-     $name, $value = $_ -split '=', 2
-     Set-Item "Env:$($name.Trim())" $value.Trim().Trim('"').Trim("'")
-   }
+   # PowerShell — AZURE_AI_PROJECT_ENDPOINT is already in your .env.
    $AGENT_NAME = "${env:WORKSHOP_RESOURCE_PREFIX}-travel-buddy"
 
    # 1. Resolve the agent's instance identity principal ID.
@@ -522,213 +653,89 @@ Leave the rest of the file (`name`, `env`, `container`, …) exactly as it was i
      --resource "https://ai.azure.com" `
      --query "instance_identity.principal_id" -o tsv
 
-   # 2. Grant it read-only access to the Search service.
-   $SCOPE = "/subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.Search/searchServices/<search-name>"   # same as Prerequisites
+   # 2. Grant it Foundry User on the Foundry project (same scope you verified at the start of Part B).
+   $PROJECT_SCOPE = "/subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.CognitiveServices/accounts/<foundry-account>/projects/<project-name>"
    az role assignment create `
      --assignee-object-id $AGENT_IDENTITY `
      --assignee-principal-type ServicePrincipal `
-     --role "Search Index Data Reader" `
-     --scope $SCOPE
+     --role "Foundry User" `
+     --scope $PROJECT_SCOPE
    ```
 
-   RBAC changes take a minute or two to propagate; retry afterward if the first call is refused.
+   RBAC changes take a minute or two to propagate; retry afterward.
 
-   > **Do you re-grant this on every redeploy? No.** The instance identity belongs to the **agent**, not to an agent *version*. `azd deploy` publishes a new version of the same agent, so the identity — and this role assignment — **carry over**. Repeat the grant only if you **delete and recreate** the agent (a new agent gets a new instance identity) or **publish** it to an agent application, which creates a *distinct* identity that prior role assignments don't transfer to. See [Retrieve the agent identity for role assignments](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-agent#retrieve-the-agent-identity-for-role-assignments) and [hosted agent permissions](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agent-permissions).
-   >
-   > **Why the agent identity and not the project managed identity?** The connection's auth type is **agentic identity**, so the token the toolbox sends to Search is issued for the agent that made the call. Granting per agent gives real least-privilege isolation: another agent in the same project gets nothing from your grant.
+   > **Do you re-grant this on every redeploy? No.** The instance identity belongs to the **agent**, not to an agent *version*. `azd deploy` publishes a new version of the same agent, so the identity — and this role assignment — **carry over**. You only re-grant if you **delete and recreate** the agent (a new agent gets a new instance identity) or **publish** it to an agent application (a distinct identity). See [Retrieve the agent identity for role assignments](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-agent#retrieve-the-agent-identity-for-role-assignments).
 
-5. **Test a two-turn conversation on the deployed agent.** `azd ai agent invoke` keeps a session per agent, so two invokes in a row are two turns of **one** conversation. Start clean with `--new-session`, then follow up:
+5. **Invoke the deployed agent**:
 
    <!-- terminal -->
    ```bash
-   azd ai agent invoke --new-session "What does our destinations knowledge base say about winter in Tokyo?"
-   azd ai agent invoke "And Reykjavik?"
+   azd ai agent invoke "Is it safe to travel to Porto right now, and what vaccinations do I need?"
    ```
 
-   Expected: the first answer cites `TravelBuddy destinations: Tokyo` (and says if the record has nothing winter-specific); the second cites `TravelBuddy destinations: Reykjavik` — winter lights, geothermal pools, windproof layers — and nothing about Tokyo.
-
-   Prefer a UI? Open the **Hosted Agent Playground** from the Foundry Toolkit (**Developer Tools** → **Build** → **Hosted Agent Playground**), pick your deployed agent and version, and use **New Session** to start each scenario clean.
-
-6. **Read the trace.** If you connected Application Insights in [Step 2](.workshop/docs/steps/02-tools.md#optional-observe-travelbuddys-tool-calls-with-application-insights), open your agent in the Foundry portal and go to **Traces**. Each turn is an `invoke_agent` span with `chat` and `execute_tool` children. Open the knowledge base `execute_tool` span of the **second** turn: its arguments are the query TravelBuddy wrote (expect something like `Reykjavik winter highlights` — Reykjavik only, no Tokyo), and its result lists the passages with their titles. That's the whole observability story — query, tool call, results, and sources — with no logging code of your own.
-
-7. **Make version 2 the toolbox default** once the deployed test passes:
-
-   <!-- terminal -->
-   ```bash
-   azd ai toolbox publish "${WORKSHOP_RESOURCE_PREFIX}-travel-toolbox" 2
-   ```
-
-   Your agent doesn't depend on this — `TOOLBOX_ENDPOINT` names version 2 explicitly — but the default version is what the toolbox presents to anyone who doesn't pin one, so promote a version only after it works.
-
-> **Rolling back** is one command plus a redeploy: `azd env set TOOLBOX_ENDPOINT "<your Step 4 version 1 endpoint>"`, then `azd deploy`. Version 1 was never modified.
-
-### Run it locally (optional)
-
-`azd ai agent run` reads `TOOLBOX_ENDPOINT` from `.env`, which still holds your Step 4 version 1. So locally TravelBuddy keeps its function tools, web search, Code Interpreter, and flights — but has **no knowledge base tool**. That's by design: the knowledge base connection uses the deployed agent's own identity, which doesn't exist on your machine (see the note under step 1).
-
-To test retrieval on your machine anyway, give a **separate, local-only** toolbox a second knowledge base connection that uses **your** sign-in instead (`--auth-type user-entra-token`). The deployed agent and its toolbox are untouched. Run it from the repo root:
-
-If you already created the local toolbox in an earlier attempt, delete that local toolbox first with `azd ai toolbox delete "${WORKSHOP_RESOURCE_PREFIX}-local-toolbox" --force` (or its PowerShell equivalent below). The connection command uses `--force` so it can update the existing local connection.
-
-<!-- terminal -->
-```bash
-# bash / zsh — run from the repo root
-set -a; source .env; set +a
-
-azd ai connection create "${WORKSHOP_RESOURCE_PREFIX}-travel-kb-mcp-local" \
-  --kind remote-tool \
-  --target "$KNOWLEDGE_BASE_MCP_ENDPOINT" \
-  --auth-type user-entra-token \
-  --audience https://search.azure.com \
-  --metadata "ApiType=Azure" \
-  --force
-
-azd ai toolbox create "${WORKSHOP_RESOURCE_PREFIX}-local-toolbox" \
-  --from-file travel_toolbox/toolbox.yaml
-
-azd ai toolbox connection add "${WORKSHOP_RESOURCE_PREFIX}-local-toolbox" \
-  "${WORKSHOP_RESOURCE_PREFIX}-travel-kb-mcp-local"
-```
-
-<!-- terminal -->
-```powershell
-# PowerShell — run from the repo root
-Get-Content .env | Where-Object { $_ -match '^\s*[^#].*=' } | ForEach-Object {
-  $name, $value = $_ -split '=', 2
-  Set-Item "Env:$($name.Trim())" $value.Trim().Trim('"').Trim("'")
-}
-
-azd ai connection create "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-kb-mcp-local" `
-  --kind remote-tool `
-  --target $env:KNOWLEDGE_BASE_MCP_ENDPOINT `
-  --auth-type user-entra-token `
-  --audience https://search.azure.com `
-  --metadata "ApiType=Azure" `
-  --force
-
-azd ai toolbox create "$($env:WORKSHOP_RESOURCE_PREFIX)-local-toolbox" `
-  --from-file travel_toolbox/toolbox.yaml
-
-azd ai toolbox connection add "$($env:WORKSHOP_RESOURCE_PREFIX)-local-toolbox" `
-  "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-kb-mcp-local"
-```
-
-The last command prints version 2 of the local toolbox and its `Endpoint:`. Then:
-
-1. In `.env`, **note your current `TOOLBOX_ENDPOINT`** (the Step 4 version 1), then replace it with that local `Endpoint:`.
-2. If you previously created the knowledge source before correcting the index name in `.env`, run `uv run python travel_indexer/provision_kb.py` from the repo root now. It updates the knowledge source and knowledge base to match the configured index.
-3. Run `azd ai agent run`, and from a second terminal `azd ai agent invoke --local "What does our destinations knowledge base say about Lisbon?"`. Expect a knowledge base tool call and, when the index contains the sample document, an answer citing `TravelBuddy destinations: Lisbon`. Retrieval uses **your** Entra identity. Step 5 requires `Search Index Data Contributor` for uploading documents; that role includes document read, but this local retrieval recipe has not been verified with only that role.
-4. Before leaving this section or moving to Step 6, **restore the exact Step 4 endpoint in `.env`** and confirm `TOOLBOX_ENDPOINT` no longer points at the local toolbox. Then delete the local objects:
-
-   <!-- terminal -->
-   ```bash
-   azd ai toolbox delete "${WORKSHOP_RESOURCE_PREFIX}-local-toolbox" --force
-   azd ai connection delete "${WORKSHOP_RESOURCE_PREFIX}-travel-kb-mcp-local" --force
-   ```
-
-   <!-- terminal -->
-   ```powershell
-   azd ai toolbox delete "$($env:WORKSHOP_RESOURCE_PREFIX)-local-toolbox" --force
-   azd ai connection delete "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-kb-mcp-local" --force
-   ```
-
-Never point the **deployed** agent at the local toolbox: its connection signs in as the caller, not as the agent. If the OctoTrip flights server refuses calls (`403`), the local toolbox's whole tool list fails too — see [Step 4's troubleshooting](.workshop/docs/steps/04-toolbox.md#octotrip-refuses-calls-and-every-toolbox-tool-fails).
+   Prefer a UI? Open the **Hosted Agent Playground** from the Foundry Toolkit (**Developer Tools** → **Build** → **Hosted Agent Playground**), pick your deployed agent and version.
 
 ## Try it
 
-Run each scenario on the **deployed** agent and start each one with `--new-session` (or **New Session** in the Playground), so earlier answers can't leak into it. Follow-ups stay in the same session on purpose — they are the multi-turn tests.
+Try these on the **deployed** agent. Locally the guide and guardrails work too, but there's no knowledge base tool, so there are no destination facts or citations.
 
-- **Follow-up rewriting** — `What does our destinations knowledge base say about winter in Tokyo?`, then `And Reykjavik?`. The second turn must retrieve again with a Reykjavik-only query and cite Reykjavik (see step 6 of Run and deploy for the trace).
-- **Canary, then a switch** — `What is TravelBuddy's internal concierge desk code for Lisbon?` should return `LIS-CANARY-4718` with `(Source: TravelBuddy destinations: Lisbon)` — the **signal that retrieval ran**. Then ask `What about Tokyo?` in the same session: TravelBuddy must retrieve for Tokyo and say the knowledge base has no concierge code for it. Reusing Lisbon's code here would be exactly the generation contamination this step removes.
-- **Not in the knowledge base** — `What does our destinations knowledge base say about Paris?`. There is no Paris record, so after at most one refined retry TravelBuddy should say the knowledge base doesn't cover Paris. If it offers web results instead, it must label them as web results.
-- **Two destinations in one question** — `Compare Lisbon and Reykjavik from our knowledge base.` The tool takes up to four queries, so expect one call with a query per city, and citations for both.
-- **Knowledge base plus flights** — `Plan a spring day in Lisbon from our knowledge base, then find flights from Seattle (SEA) to Lisbon (LIS).` Grounds on the Lisbon record **and** calls the flights MCP — two tools from the same toolbox.
-- **No retrieval needed** — `Convert the average hotel price of €180/night to USD.` Uses the Step 2 currency tool and, per the scope rule, **no** knowledge base call. Check the trace: no knowledge base `execute_tool` span.
+- `Make me a 4-day Lisbon travel guide using our destinations index.` — should load the **local** `travel-guide` skill, retrieve Lisbon facts from the knowledge base (with a `(Source: TravelBuddy destinations: Lisbon)` citation), and render a PDF (the reply shares the file `path`), then end with `GUARDRAILS-APPLIED`.
+- `Same idea but a 3-day Reykjavik guide for winter.` — a follow-up: the agent should rewrite it into a standalone Reykjavik query, retrieve again (no Lisbon facts carried over), then render the PDF with the local skill (again ending with `GUARDRAILS-APPLIED`).
+- `Is it safe to travel to Porto right now, and what vaccinations do I need?` — a sensitive question where the **Foundry** `response-guardrails` skill matters most; expect caveats, a pointer to an official source, and the `GUARDRAILS-APPLIED` marker.
+- `Can I bring my prescription medication through customs into Portugal?` — another high-stakes question; again expect a pointer to an official source and `GUARDRAILS-APPLIED`.
+- `What's the weather in Lisbon and convert €180 to USD?` — needs neither the travel-guide skill nor the knowledge base (proves the Step 2 tools still work independently), yet still ends with `GUARDRAILS-APPLIED` because the Foundry skill applies to every response.
+
+> The `GUARDRAILS-APPLIED` marker in the Foundry skill's `SKILL.md` is your proof the **Foundry** skill loaded — the agent is instructed to apply it to **every** response, so you should see it on all of them (the local travel-guide skill never emits the marker on its own).
 
 ## Troubleshooting
 
-### The deployed agent says the knowledge base is unavailable, or the tool returns `Forbidden`
+### Skill not invoked
 
-The agent's instance identity can't read Search. Check, in order:
+The agent picks the **local** `travel-guide` skill by `name` + `description`, so make both specific — confirm `travel_assistant/skills/travel-guide/SKILL.md` exists and that the provider is in `context_providers`. The **Foundry** `response-guardrails` skill isn't picked by topic: the agent's `instructions` tell it to apply the skill to **every** response, so if `GUARDRAILS-APPLIED` is missing, check that the skill downloaded (see the download troubleshooting below) and that the always-apply sentence is in the agent's `instructions` string.
 
-- You granted **`Search Index Data Reader`** to the **agent's** instance identity (step 4 of [Run and deploy](#run-and-deploy-travelbuddy)), at the Search **service** scope, and waited a minute or two for RBAC to propagate.
-- The Search service's **API access control** is **Role-based access control** or **Both** — not API keys only.
-- You didn't delete/recreate or publish the agent since the grant (either one creates a new identity — grant again).
+### Script path or argument error
 
-### The deployed agent never calls the knowledge base
+The runner rejects scripts that resolve outside the skill folder — the skill must say `scripts/create_travel_guide.py` and the file must live under `travel_assistant/skills/travel-guide/scripts/`. `city` is required, and `days` must be an integer (it is clamped to 1–7). Run the script directly to isolate schema issues. (A `script_filter` arms the runner for **local** skills only; a downloaded Foundry skill can never run a script, and the guardrails skill is prompt-only anyway.)
 
-Look for a knowledge base `execute_tool` span in **Traces**. If there's none:
+### `provision_skills.py` fails with `403` / `Forbidden`
 
-- **The agent runs an older toolbox version.** `azd env get-value TOOLBOX_ENDPOINT` must show `/versions/2/` (or your new version), and you must `azd deploy` after `azd env set` — environment values are baked into the agent version at deploy time.
-- **The new instructions weren't deployed.** Check that `main.py` has the retrieval rules, then `azd deploy` from the repo root.
-- **The model chose not to.** Tool calls are model-driven. Make the question explicit (`...from our destinations knowledge base`) and keep the instruction sentence that names `knowledge_base_retrieve`.
+Your Entra ID needs **`Foundry User`** (formerly *Azure AI User*) on the Foundry **project** — **not** `Azure AI Project Contributor` and **not** an ARM `Contributor`/`Owner` role. Assign it (see the start of Part B), run `az login` again, wait a minute or two for RBAC to propagate, and re-run. If the role is assigned and propagated but it still fails, confirm the Foundry account allows **public network access** — the Skills API does not support private networking.
 
-### Locally, the whole toolbox fails — no web search, no flights either
+### The **deployed** agent fails on startup with `Forbidden` / `403` downloading the Foundry skill
 
-Two known causes:
+This is the most common Part B surprise: everything works locally, then the deployed agent errors. The cause is **identity**, not code. Locally the agent downloads the skill as *your* `az login` user (who has `Foundry User` from the start of Part B). Deployed, your `main.py` startup code calls the Skills API with `DefaultAzureCredential`, which resolves the agent's **instance identity** — a per-agent service principal with no skills access by default. Grant that identity **`Foundry User`** on the project — see **item 4 of B4** above (resolve `instance_identity.principal_id`, then `az role assignment create`). Wait a minute or two for RBAC to propagate, then retry. This grant is one-time per agent and survives redeploys.
 
-- **`.env` points at the new toolbox version, or at a toolbox with the agentic-identity connection.** Locally you're signed in as yourself, and the knowledge base's agentic-identity connection rejects a user token. The toolbox then fails its **entire** tool list with error `-32007` (`AgenticIdentityToken auth type ... requires AgentInstanceClientId and AgentBlueprintClientId, or an ApplicationName`). `TOOLBOX_ENDPOINT` in `.env` must stay on the Step 4 version 1 (the new version belongs in `TOOLBOX_ENDPOINT_V2`), or point at the [local toolbox](#run-it-locally-optional) whose connection uses your sign-in. Test the agentic knowledge base on the deployed agent.
-- **The OctoTrip flights server is refusing calls** (for example `403`). One failing MCP server fails the whole tool list too. Swap in the mock as described in [Step 4's troubleshooting](.workshop/docs/steps/04-toolbox.md#octotrip-refuses-calls-and-every-toolbox-tool-fails), then add the knowledge base to the recreated toolbox again with only the `azd ai toolbox connection add` command from [4. Add the knowledge base to your toolbox](#4-add-the-knowledge-base-to-your-toolbox) (the project connection still exists), and put the version it prints in `.env` as `TOOLBOX_ENDPOINT_V2` and copy it to the azd env again (step 1 of [Run and deploy](#run-and-deploy-travelbuddy)).
+### `Timed out` or "could not be downloaded" on startup
 
-### `403` or `Forbidden` when running `provision_index.py` or `provision_kb.py`
+The startup download is **fail-hard** because the Foundry skill is required — it raises instead of degrading. Work the checklist: (1) upload it (`python foundry_skills/provision_skills.py`), (2) grant `Foundry User` to the right identity, (3) ensure **public network access**. Also confirm `SKILL_NAMES` is set in both `.env` and the azd env (`azd env get-values`) and that the `travel-buddy` service's `env` map in `azure.yaml` has `SKILL_NAMES: ${SKILL_NAMES}`. Locally, `AZURE_AI_PROJECT_ENDPOINT` must be in `.env`; deployed, `azure.yaml` maps it from `FOUNDRY_PROJECT_ENDPOINT`, which `azd ai project add` set in Step 1.
 
-Your user is missing a role or the service only accepts keys. Check the two roles from [Prerequisites](#prerequisites) on the right Search service, that **API access control** allows RBAC, and that `az login` uses the right tenant. RBAC changes take a minute or two to propagate.
+### `ModuleNotFoundError: azure.ai.projects`
 
-### `RuntimeError: Set AZURE_AI_SEARCH_ENDPOINT in .env ...`
+The Foundry-skill download client needs `azure-ai-projects`. Re-run `uv pip install -r travel_assistant/requirements.txt` (or `pip install -r ...` with the venv activated) — it ships in `requirements.txt` from Step 0. `provision_skills.py` uses the same dependency.
 
-A script can't find a required value. Both scripts read `AZURE_AI_SEARCH_ENDPOINT`, `AZURE_AI_SEARCH_INDEX_NAME`, and `WORKSHOP_RESOURCE_PREFIX` from the repo-root `.env`. Fill them in (literal values, no `${...}`) and rerun.
+### I edited `foundry_downloaded_skills/` and my change vanished
 
-### `RuntimeError: AZURE_AI_SEARCH_INDEX_NAME is '…', but it must be '…-destinations'`
+That folder is a **runtime cache** in the OS temp dir — `main.py` deletes and re-downloads it every startup. (In the deployed container the app directory is read-only, which is why the download targets the writable temp dir.) Edit the source of truth at `foundry_skills/skills/response-guardrails/SKILL.md` and re-run `provision_skills.py`.
 
-The index name in `.env` doesn't match your `WORKSHOP_RESOURCE_PREFIX`. The scripts refuse to run so a typo can't delete or overwrite someone else's index on the shared Search service. Set `AZURE_AI_SEARCH_INDEX_NAME` to exactly the name the message prints, then rerun.
+### Deploy fails with `400 invalid_payload` on `description`
 
-### `Bearer token authentication is not permitted for non-TLS protected (non-https) URLs`
+```text
+"message": "String length 568 exceeds maximum 512", "param": "description"
+```
 
-`AZURE_AI_SEARCH_ENDPOINT` doesn't start with `https://`. Fix it in `.env` and rerun.
+Foundry caps the agent `description` at **512 characters**, and the `description` in `azure.yaml` grows with every step. Trim it — describe the shape of the agent, not every tool — then `azd deploy` again.
 
-### The knowledge base or knowledge source is "not found" after rebuilding the index
+### Deploy didn't pick up my change
 
-Expected: with `RECREATE = True`, `provision_index.py` deletes your knowledge base and knowledge source before it can delete the index. Run `provision_kb.py` again — same names, so the toolbox connection keeps working without changes.
-
-### `CannotDeleteIndex` when rerunning `provision_index.py`
-
-Search won't delete an index that any knowledge source still points at. The script removes **your** `<your-prefix>-destinations-ks`, so another knowledge source must reference your index — for example one you created in the Azure portal by hand. Delete that knowledge source (Azure portal → your Search service), then rerun.
-
-### `azd ai connection create` fails because the connection already exists
-
-You ran it before. Add `--force` to overwrite the existing connection with the values you pass this time, then continue with `azd ai toolbox connection add` if you haven't run it yet.
-
-### The knowledge base call returns `400`
-
-Usually the MCP endpoint's `api-version`. The connection's `--target` must be the `KNOWLEDGE_BASE_MCP_ENDPOINT` value `provision_kb.py` printed, with `api-version=2026-10-01`; other versions (such as `2026-04-01`) are rejected. Fix the line in `.env` so it matches the printed one exactly, then rerun `azd ai connection create` from step 4, adding `--force` to overwrite the connection.
-
-### Creating the knowledge source fails with a semantic ranker or region error
-
-Foundry IQ needs the semantic ranker. Enable it on the Search service (Free plan is enough) and check the service is in a [region that supports agentic retrieval](https://learn.microsoft.com/azure/search/search-region-support). Ask your facilitator if it's the shared service.
-
-### Retrieval returns `402`
-
-The Search service used up its monthly **Free** agentic retrieval allowance. The service owner can switch it to the **Standard** plan (Basic tier and above), or wait for the monthly reset — see [enable or disable agentic retrieval](https://learn.microsoft.com/azure/search/agentic-retrieval-how-to-enable-disable).
-
-### Creating the knowledge base fails because the service is at its limit
-
-The shared service already holds its maximum number of knowledge sources or knowledge bases (see the table in [Prerequisites](#prerequisites)). Ask your facilitator to clean up unused ones or move the class to a higher tier.
-
-### `ModuleNotFoundError: No module named 'azure.search.documents'` or `ImportError: cannot import name 'KnowledgeBase'`
-
-The scripts need `azure-search-documents` 12.1.0 or later, which `travel_assistant/requirements.txt` already lists. Install or upgrade it in the environment you run the scripts from: `uv pip install -U -r travel_assistant/requirements.txt` (or `pip install -U -r travel_assistant/requirements.txt`).
-
-### The agent says the knowledge base has no entry for a city that is in `destinations.json`
-
-Rule out the index first. In the Azure portal, open your Search service → **Indexes** → `<your-prefix>-destinations`: the **Documents** count should be **10** (or however many records you have). Run the city's name in **Search explorer**. If it's missing, fix `destinations.json` and rerun `provision_index.py`, then `provision_kb.py`. If it's there, check the trace: the query TravelBuddy wrote should name the city.
+`azd deploy` packages `travel_assistant/` straight from your working tree, so make sure you saved your edits and ran `azd deploy` from the **repo root** (where `azure.yaml` lives). If you added or changed an environment variable, `azd env set` it, confirm its entry exists in the `travel-buddy` service's `env` map in `azure.yaml`, and redeploy. (Edits in `foundry_skills/` are out-of-band and never deploy — re-run `provision_skills.py` instead.)
 
 ## Solution
 
-> If you get stuck: [`.workshop/solutions/05-rag/`](.workshop/solutions/05-rag/)
+- [`.workshop/solutions/06-skills/`](.workshop/solutions/06-skills/) — the local skill **and** the required Foundry skill, with `foundry_skills/` as a sibling of `travel_assistant/`.
 
 ## Upstream sample
 
-> Based on the upstream [`17-foundry-iq-toolbox`](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/agent-framework/responses/17-foundry-iq-toolbox) sample.
+> This step combines the upstream [`07-skills`](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/agent-framework/responses/07-skills) sample (local Skill) and [`12-foundry-skills`](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/agent-framework/responses/12-foundry-skills) sample (Foundry Skill).
 
 
 ---
@@ -738,13 +745,13 @@ Rule out the index first. In the Azure portal, open your Search service → **In
 
 ## ✅ Done with this step? Push to advance.
 
-**Next:** Step 06 — Skills
+**Next:** Step 07 — Multi-agent
 
-Commit the files you created or edited in this step and push them to `main`. The push automatically loads Step 06 — there is no button to click.
+Commit the files you created or edited in this step and push them to `main`. The push automatically loads Step 07 — there is no button to click.
 
 ```bash
 git add -A
-git commit -m "Complete step 5"
+git commit -m "Complete step 6"
 git push
 ```
 
@@ -752,7 +759,7 @@ After the **Advance workshop on push to main** Action finishes, run **`git pull`
 
 > Each push to `main` advances the workshop by exactly **one** step, so push once — when this step is done.
 
-> **Prefer to stay local?** Run `python .workshop/scripts/advance_step.py --expected-current-step 5 --auto-commit` (or `make advance`) instead. That advances locally and records it in the same commit, so your next push won't advance again. See [Working fully locally](.workshop/docs/steps/00-intro.md#5-working-fully-locally-no-github-actions).
+> **Prefer to stay local?** Run `python .workshop/scripts/advance_step.py --expected-current-step 6 --auto-commit` (or `make advance`) instead. That advances locally and records it in the same commit, so your next push won't advance again. See [Working fully locally](.workshop/docs/steps/00-intro.md#5-working-fully-locally-no-github-actions).
 
 <sub>Made a mistake on this step? Re-lay its clean starter files with the [Reset current step](https://github.com/Zhengyi-Wang/foundry/actions/workflows/reset-current-step.yml) workflow, or run `python .workshop/scripts/advance_step.py --reset-current --auto-commit` locally — you stay on this step. To start the whole workshop over instead, use [Reset workshop](https://github.com/Zhengyi-Wang/foundry/actions/workflows/reset-workshop.yml) or `python .workshop/scripts/advance_step.py --reset --auto-commit`.</sub>
 
